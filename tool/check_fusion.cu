@@ -195,7 +195,7 @@ int main() {
         CK(cudaSetDevice(device));
         cudaStream_t st;
         CK(cudaStreamCreate(&st));
-        for (int T : { 1, 2, 4, 8, 16, 17, 64, 256 }) {
+        for (int T : { 1, 2, 4, 8, 16, 17, 64, 256, 1024 }) {
             const int A = T * 10;
             auto lg = alloc<float>(T * NE), weights = alloc<float>(A), weights2 = alloc<float>(A);
             auto ids = alloc<int>(A), ids2 = alloc<int>(A), slot = alloc<int>(NE);
@@ -228,7 +228,7 @@ int main() {
                 equal(gs, gs2, groups);
                 equal(off, off2, groups + 1);
                 auto ii = read(ids2, A), pp = read(pos2, A), rr = read(rows2, A), oo = read(off2, groups + 1), gg = read(gs2, groups);
-                vector<int> used(A);
+                vector<int> used(A), last(NE, -1);   // (a group's rows in token order)
                 for (int i = 0; i < A; i++) {
                     if (slots[ii[i]] < 0) {
                         CHECK(pp[i] == -1);
@@ -236,6 +236,8 @@ int main() {
                     }
 
                     CHECK(pp[i] >= 0 && pp[i] < oo.back() && !used[pp[i]]++);
+                    CHECK(pp[i] > last[ii[i]]);
+                    last[ii[i]] = pp[i];
                     CHECK(rr[pp[i]] == i / 10);
                     int g = int(std::upper_bound(oo.begin(), oo.end(), pp[i]) - oo.begin()) - 1;
                     CHECK(gg[g] == slots[ii[i]]);

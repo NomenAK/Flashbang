@@ -260,7 +260,7 @@ struct Model {
         pos = (int*)dv(A2, "workspace: pos");
         rows = (int*)dv(A2, "workspace: rows");
         ng = (int*)dv(1, "workspace: ng");
-        tiles = (int*)dv(2 + NE + A2 / 8, "workspace: tiles");
+        tiles = (int*)dv(cu_mma_tiles_ints(NE, A2), "workspace: tiles");
         xs = dv(3 * NL * NE, "workspace: expert scales");
         gslot = (int*)dv(NE, "workspace: gslot");
         goff = (int*)dv(NE + 1, "workspace: goff");

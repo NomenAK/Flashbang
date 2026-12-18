@@ -28,8 +28,9 @@ constexpr size_t M5N_PAGE = (size_t)KP * (2 * 256 + 128);
 // the step's K, V and index keys into their pages
 void m5n_kv_put(const float* k, const float* v, const float* ik, void* pages, int kvt, int T, const Meta* m, cudaStream_t st);
 // the indexer's scores of queries t0 .. t0 + nq - 1 that see more than 2048 positions (pos >= 2048): sc[q][j] =
-// sum over the 4 heads of w[h] relu(q_h . key_j) for j <= pos (rows of cap); q rows of 4 x 128, w rows of 4 (already
-// scaled by 1 / sqrt(512))
+// sum over the 4 heads of w[h] relu(q_h . key_j) for j <= pos (rows of cap; the keys in f16, q as two f16 parts, f32
+// sums), the same bits whatever other queries the call holds; q rows of 4 x 128, w rows of 4 (already scaled by
+// 1 / sqrt(512))
 void m5n_idx_score(const float* q, const float* w, const void* pages, int kvt, float* sc, int cap, int t0, int nq, const Meta* m,
                    cudaStream_t st);
 // each such query's best 2048 positions (ties: the lower position), ascending, into sel[t][2048]

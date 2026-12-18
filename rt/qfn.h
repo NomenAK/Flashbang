@@ -36,7 +36,7 @@ namespace qfn {
 // the models' shapes: model/qwen-3.8-flash-next.h (Flash), model/qwen-4-35b-a3b.h (A3B)
 
 // the step's limits
-constexpr int TMAX = MT;   // tokens per step
+inline int& TMAX = step_tokens;   // tokens per step (the expert models' 256, or up to 1024: main.cpp)
 constexpr int LMAX = MS;   // logit rows per step
 inline int& CTX = context_tokens;
 inline int mtp_depth = 1;        // MTP drafts a step at most: the MTP layer chained on its own output (mtp_depth)
@@ -381,7 +381,7 @@ struct Seg {
 template <class S> struct Dflash {
     static constexpr int D = S::D, TB = S::TB, BS = dfl::BS, NT = dfl::NT, NDM = S::NDM, LMAX = S::MSR;
     static constexpr size_t RB = S::RB;
-    static size_t t2() { return (size_t)(LMAX == MS ? MT : step_tokens) + 2; }   // rows of its model's steps
+    static size_t t2() { return (size_t)step_tokens + 2; }   // rows of its model's steps
 
     struct Layer {
         Wt attn_norm, qkv, q_norm, k_norm, o, attn_base, attn_dyn;   // attention (q | k | v rows) and its convolution
@@ -1034,7 +1034,7 @@ template <class Sh> struct ModelT {
     static constexpr int KVW = AKV * AD;               // K (or V) elements a token
     static constexpr size_t PB = (size_t)9 * DR * 4;   // n-gram history bytes (one layer)
     static constexpr int ER = 16;                      // embedding and n-gram rows per work item
-    static constexpr size_t A2 = (TMAX + 2) * TOPK;    // routing entries per layer in hids / hwts / hpos
+    static size_t A2() { return (TMAX + 2) * (size_t)TOPK; }   // routing entries per layer in hids / hwts / hpos
     static constexpr int HOST_T = 16;                  // steps up to this long stage the CPU leg's input in route()
     static constexpr int RC = 8;                       // the CPU sum in RC column chunks, so several workers share it
 
@@ -1249,9 +1249,9 @@ template <class Sh> struct ModelT {
             hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
             hccnt = (int*)hp(LMAX, "staging: sampling candidates");
         }
-        hwts = hp(A2 * NL, "staging: hwts");
-        hids = (int*)hp(A2 * NL, "staging: hids");
-        hpos = (int*)hp(A2 * NL, "staging: hpos");
+        hwts = hp(A2() * NL, "staging: hwts");
+        hids = (int*)hp(A2() * NL, "staging: hids");
+        hpos = (int*)hp(A2() * NL, "staging: hpos");
         hm = (Meta*)hp(sizeof(Meta) / 4, "staging: hm");
 
         // the MTP pass's staging, and its slot map: every expert resident, slot e holds expert e
@@ -1447,11 +1447,11 @@ template <class Sh> struct ModelT {
         vv = dv(T2 * AKV * AD, "workspace: vv");
         q = dv(T2 * AH * AD, "workspace: q");
         att = dv(T2 * AH * AD, "workspace: att");
-        att_tmp = dv((size_t)T2 * 8 * AH * (AD + 2), "Attention scratch");
+        att_tmp = dv((size_t)(MT + 2) * 8 * AH * (AD + 2), "Attention scratch");   // (op_attn's, at any T)
         qi = dv(T2 * IHEADS * IDIM, "workspace: qi");
         ki = dv(T2 * IDIM, "workspace: ki");
         sel = (int*)dv(T2 * ITOP, "workspace: sel");
-        idx_scores = dv(T2 * idx_stride(CTX), "QSA scores");
+        idx_scores = dv((MT + 2) * idx_stride(CTX), "QSA scores");   // (op_idx_select's and op_attn's, at any T)
         lg = dv(T2 * NE, "workspace: lg");
         xf = dv(T2 * D, "workspace: xf");
         hg = dv(T2 * FF, "workspace: hg");
@@ -1485,18 +1485,18 @@ template <class Sh> struct ModelT {
         act.q = (int8_t*)dv(T2 * aw / 4, "workspace: act.q");
         act.s = dv(T2 * aw / 32, "workspace: act.s");
         act.m = dv(T2 * aw / 16, "workspace: act.m");
-        wts = dv(A2, "workspace: wts");
-        gu = dv(A2 * 2 * FF, "Expert gate/up rows");
-        hh = dv(A2 * FF, "Expert hidden rows");
-        yd = dv(A2 * D, "Expert output rows");
+        wts = dv(A2(), "workspace: wts");
+        gu = dv(A2() * 2 * FF, "Expert gate/up rows");
+        hh = dv(A2() * FF, "Expert hidden rows");
+        yd = dv(A2() * D, "Expert output rows");
         yg = dv(T2 * D, "workspace: yg");
-        ids = (int*)dv(A2, "workspace: ids");
-        pos = (int*)dv(A2, "workspace: pos");
-        rows = (int*)dv(A2, "workspace: rows");
+        ids = (int*)dv(A2(), "workspace: ids");
+        pos = (int*)dv(A2(), "workspace: pos");
+        rows = (int*)dv(A2(), "workspace: rows");
         ng = (int*)dv(1, "workspace: ng");
         gslot = (int*)dv(NE, "workspace: gslot");
         goff = (int*)dv(NE + 1, "workspace: goff");
-        tiles = (int*)dv(2 + NE + T2 * TOPK / 8, "workspace: tiles");
+        tiles = (int*)dv(cu_mma_tiles_ints(NE, T2 * TOPK), "workspace: tiles");
         nmiss = (int*)dv(1, "workspace: nmiss");
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
         if (dflash)
@@ -1744,7 +1744,7 @@ template <class Sh> struct ModelT {
         gemm2(lw.router, lg, lw.sh_gate_inp, gs, xf, T, st);
         op_route<Sh>(lg, T, ids, wts, xc->L[l].dslot, ng, gslot, goff, rows, pos, nmiss, st);
         if (host) {
-            const size_t o = l * A2;
+            const size_t o = l * A2();
             const int A = T * TOPK;
             op_copies({ { hids + o, hwts + o, hpos + o, hxf }, { ids, wts, pos, xf }, { A, A, A, T * D } }, st);
         }
@@ -2098,9 +2098,9 @@ template <class Sh> struct ModelT {
     // Routing came from the GPU (op_topk / op_moe_plan): count it, keep the assignments that are not resident, deal the
     // experts they use to the CPU domains, and gather each one's input rows; optionally reserve large misses for upload
     void routing(Moe& mo, int l, int T, int workers, vector<int>* uploads = nullptr, int min_rows = 1, bool tail = false) {
-        const int* rid = hids + l * A2;
-        const int* rpos = hpos + l * A2;
-        const float* rwts = hwts + l * A2;
+        const int* rid = hids + l * A2();
+        const int* rpos = hpos + l * A2();
+        const float* rwts = hwts + l * A2();
         mo.rows.resize(NE);
         int hit = 0;
         for (int i = 0; i < T * TOPK; i++) {
@@ -2467,10 +2467,10 @@ template <class Sh> struct PipeT {
         Job* copy = add_job(s, gpu, K_COPY, l, 2);
         copy->what = mo ? C_TO_CPU : C_ROUTING;
         copy->gpu = [m, mo, l, T](Job&, void* st) {
-            CK(cudaMemcpyAsync(m->hids + l * Model::A2, m->ids, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
-            CK(cudaMemcpyAsync(m->hpos + l * Model::A2, m->pos, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+            CK(cudaMemcpyAsync(m->hids + l * Model::A2(), m->ids, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+            CK(cudaMemcpyAsync(m->hpos + l * Model::A2(), m->pos, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
             if (mo) {
-                CK(cudaMemcpyAsync(m->hwts + l * Model::A2, m->wts, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                CK(cudaMemcpyAsync(m->hwts + l * Model::A2(), m->wts, T * TOPK * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
                 CK(cudaMemcpyAsync(m->hxf, m->xf, (size_t)T * D * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
             }
         };
@@ -2487,9 +2487,9 @@ template <class Sh> struct PipeT {
 
             int uses[NE] = {}, hit = 0;
             for (int i = 0; i < T * TOPK; i++) {
-                const int e = m->hids[l * Model::A2 + i];
+                const int e = m->hids[l * Model::A2() + i];
                 xc->cnt[l * NE + e]++;
-                if (m->hpos[l * Model::A2 + i] < 0)
+                if (m->hpos[l * Model::A2() + i] < 0)
                     uses[e]++;
                 else {
                     hit++;
@@ -2907,7 +2907,7 @@ template <class Sh> struct PipeT {
                     to_cpu = add_job(s, m->g, K_COPY, l, 2);
                     to_cpu->what = C_TO_CPU;
                     to_cpu->gpu = [m, l, T](Job&, void* st) {
-                        const size_t A = (size_t)T * TOPK, o = l * Model::A2;
+                        const size_t A = (size_t)T * TOPK, o = l * Model::A2();
                         CK(cudaMemcpyAsync(m->hids + o, m->ids, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
                         CK(cudaMemcpyAsync(m->hwts + o, m->wts, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
                         CK(cudaMemcpyAsync(m->hpos + o, m->pos, A * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));

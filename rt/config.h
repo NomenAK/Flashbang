@@ -119,10 +119,12 @@ struct Config {
             "waves allowed in the first GPU's layers at once (0: the waves in use / the GPUs); more fill the gaps of one wave's CPU legs, "
             "fewer keep the waves pipelined over the GPUs");
         add("prefill_budget", "256", "live", "Scheduling", "int", "",
-            "prompt tokens per step beside decoding sequences (256: no cap, but for GLM's longer steps, step_tokens)");
+            "prompt tokens per step beside decoding sequences (256: no cap, but for longer steps, step_tokens)");
         add("step_tokens", "0", "restart", "Scheduling", "int", "",
-            "GLM: tokens a step at most, 256 to 1024 (0: 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads "
-            "each expert's weights for more rows; above 256 a step also holds 128 rows with logits (drafts), not 64. Bigger workspaces");
+            "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024 (0: Flash Next and the 35B 1024, or 256 with "
+            "DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads each "
+            "expert's weights, on a GPU or the CPU, for more rows; "
+            "above 256 a GLM or Mistral step also holds 128 rows with logits (drafts), not 64. Bigger workspaces");
         add("fp4_parts", "2", "restart", "Scheduling", "int", "",
             "NVFP4 experts on RTX 50 and RTX PRO Blackwell GPUs (an engine built with sm_120a code): their prompt steps multiply on the "
             "FP4 tensor cores, the activations as the sum of this many 4-bit parts (1: as NVIDIA's engines, faster in long steps; 2: "
@@ -211,6 +213,9 @@ struct Config {
             "the largest image, in tokens (2 x 2 patches of 16 pixels each; Inkling's of 20, GLM's of 14); the front end scales bigger ones down");
         add("vision_gpu", "-1", "restart", "Model and server", "int", "",
             "the GPU the vision encoder runs on, between that GPU's steps (-1: the one with the most SMs)");
+        add("vision_q8", "0", "restart", "Model and server", "bool", "",
+            "Mistral 5 Nano: the vision encoder's matrices in 8 bits (Q8_0 blocks, made as it loads; 1.8 GB instead of 3.3), "
+            "multiplied as f16");
         add("stats", "", "restart", "Model and server", "str", "",
             "routing statistics for the expert cache (empty: expert-stats.bin next to the model; other models than Qwen3.8 "
             "Flash Next: expert-stats-<id>.bin)");
@@ -328,7 +333,7 @@ struct Config {
         for (const char* k : { "gpus", "head_gpu", "split", "vram_limit_mib", "reserve_mib", "expert_mib", "slots", "context", "yarn_factor",
                                "yarn_original", "kv_pages", "state_format", "residual_format", "kv_format", "waves", "stage0_waves", "step_tokens", "graphs",
                                "mtp", "dflash", "mtp_streams", "mtp_depth", "mtp_chain_streams", "mtp_min_p", "copy_drafts", "mtp_expert_mib",
-                               "mtp_q8", "mtp_head_q4", "vision", "vision_max_tokens", "vision_gpu", "expert_policy", "expert_preload_all",
+                               "mtp_q8", "mtp_head_q4", "vision", "vision_max_tokens", "vision_gpu", "vision_q8", "expert_policy", "expert_preload_all",
                                "expert_dram_mib", "ngram_dram_mib", "preload", "abliterated", "tail_skip" })
             find(k)->per_model = true;
     }

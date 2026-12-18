@@ -423,7 +423,7 @@ void attention() {
     Meta* dm = alloc<Meta>(1);
     float *dk = alloc<float>(MTX * AD), *dv = alloc<float>(MTX * AD), *dik = alloc<float>(MTX * ID);
     float *dq = alloc<float>(TM * AH * AD), *diq = alloc<float>(TM * IH * ID), *diw = alloc<float>(TM * IH), *dout = alloc<float>(TM * AH * AD);
-    float *dsc = alloc<float>((size_t)QC * cap), *dpart = alloc<float>(M5N_PART);
+    float *dsc = alloc<float>((size_t)QC * cap), *dsc1 = alloc<float>(cap), *dpart = alloc<float>(M5N_PART);
     int* dsel = alloc<int>(TM * NSEL);
 
     for (int kvt : { KV_F16, KV_BF16, KV_F32 }) {
@@ -476,7 +476,7 @@ void attention() {
         count(name, bad, all);
 
         Err esc, eat;
-        long selbad = 0, selall = 0, refdiff = 0;
+        long selbad = 0, selall = 0, refdiff = 0, alonebad = 0, aloneall = 0;
         for (const Step& stp : steps) {
             step_meta(m, sq, stp.segs);
             const int T = m.T;
@@ -496,6 +496,16 @@ void attention() {
                 const int nq = std::min(QC, T - t0);
                 m5n_idx_score(diq, diw, pages, kvt, dsc, cap, t0, nq, dm, 0);
                 auto sc = down(dsc, (size_t)nq * cap);
+                for (int qi = 0; qi < nq; qi++) {   // each query alone: the same bits
+                    const int p = m.pos[t0 + qi];
+                    if (p < NSEL)
+                        continue;
+                    m5n_idx_score(diq, diw, pages, kvt, dsc1, cap, t0 + qi, 1, dm, 0);
+                    auto one = down(dsc1, (size_t)p + 1);
+                    for (int j = 0; j <= p; j++)
+                        alonebad += memcmp(&one[j], &sc[(size_t)qi * cap + j], 4) != 0;
+                    aloneall += p + 1;
+                }
                 m5n_idx_top(dsc, cap, dsel, t0, nq, dm, 0);
                 auto sl = down(dsel + t0 * NSEL, (size_t)nq * NSEL);
                 for (int qi = 0; qi < nq; qi++) {
@@ -587,7 +597,9 @@ void attention() {
         }
 
         snprintf(name, sizeof(name), "m5n_idx_score, KV format %d", kvt);
-        result(name, esc, 2e-6);
+        result(name, esc, 1e-3);   // (f32 keys in f16 on the tensor cores)
+        snprintf(name, sizeof(name), "m5n_idx_score alone, KV format %d", kvt);
+        count(name, alonebad, aloneall);
         snprintf(name, sizeof(name), "m5n_idx_top, KV format %d", kvt);
         count(name, selbad, selall);
         printf("%-44s %ld of %ld (near ties)\n", "  picks unlike the host scores'", refdiff, selall);

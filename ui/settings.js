@@ -552,6 +552,8 @@ export function settings() {
       ["vision_max_tokens", "Largest image", (it) => auto(it, { min: 256, max: 4096, step: 256, cur: 1024,
         fmt: (n) => `${n} tokens · ${Math.round(Math.sqrt(n)) * 32} px²` }), "Bigger images are scaled down to this many tokens of 32 × 32 pixels. Auto: 1024.", () => val("vision") === "1"],
       ["vision_gpu", "Vision GPU", gpuPick, "Where the encoder runs, between that GPU's steps. Auto: the GPU with the most SMs.", () => val("vision") === "1" && multi()],
+      ["vision_q8", "Vision in 8 bits", toggle, "The encoder's matrices as Q8_0: 1.8 GB of VRAM instead of 3.3, for experts or context. Images read a little differently.",
+        () => val("vision") === "1" && cfg.model === "m5n"],
     ]],
   ];
 

@@ -104,6 +104,9 @@ Ngram:   mix_2 = t0·m0 ^ t1·m1; mix_3 = mix_2 ^ t2·m2 (m = ple.layer_multipli
          an EOS (or the sequence start) in the window cuts it: that token and older ones hash as EOS
 ```
 
+A step of the expert models takes up to 1024 tokens (`step_tokens`; 256 with a DFlash2 drafter) and 64 logit rows: an
+expert's weights, on a GPU or in a CPU leg, are then read once for four times the rows.
+
 MTP (separate `mtp.manifest.txt` in the package): `R'_c = W_fh RMSNorm(R)_c + W_fe RMSNorm(E[next])`, one attention
 and one MoE sublayer (every expert resident) through GR read/write, then the GR mixer and the main lm head. The draft
 is its argmax over an optional subset of the vocabulary (`draft_vocab.bin`). Qwen4 35B's is its nextn layer blk.40 in
@@ -636,7 +639,7 @@ as vLLM loads them; the rest, GDP's, the latent's projections, the indexer's key
 from bf16);
 f32 the router and its bias, GDP's decay and beta projections, convolutions, A_log and dt_bias, the indexer's head
 weights, the norms and the residual's gate logits. The routed experts: Q2_K (Q2) and Q3_K (Q3) quantized again from the
-MXFP4 values by ggml, without an importance matrix; MXFP4 as published (Q4, lossless). Vision f16.
+MXFP4 values by ggml, without an importance matrix; MXFP4 as published (Q4, lossless). Vision f16 (`vision_q8`: Q8_0).
 
 Sizes: dense weights 5.1 GiB (0.8 of it the embedding, in host memory); routed experts 27.6 GiB at Q2, 36.1 at Q3 and
 44.6 at Q4 (1.97, 2.58 and 3.19 MiB an expert); GDP state 24 MiB a sequence in f32 (12 in bf16) and 6.2 MiB of
@@ -690,10 +693,13 @@ Vision (`rt/m5n_vision.h`, Mistral's Pixtral-style ViT): 30 blocks of 2048 over 
 with a 2-D rotary embedding, SwiGLU 6144; f16 weights and activations), an RMSNorm, a 2 x 2 merge and a GELU MLP to
 3072; an image's tokens are `([IMG] x w [IMG_BREAK]) x h`, the last break `[IMG_END]`, every row of the block the
 encoder's (section 9). Against `tool/m5n_vis_ref.py`'s f32 reference its rows are within 0.4 - 0.9% (relative error) from
-28 x 28 to 336 x 224 and 2.5% at 1540 x 868; 336 x 224 encodes in 16 ms.
+28 x 28 to 336 x 224 and 2.5% at 1540 x 868; 336 x 224 encodes in 16 ms. `vision_q8` keeps its matrices but the patch
+embedding as Q8_0 blocks, quantized as it loads, 1.8 GB instead of 3.3, and `op_hgemm` widens each k tile's int8 to f16
+in shared memory: 7.2% at 336 x 224, 3.9% at 224 x 420 and 6.4% at 1540 x 868 (cosine 0.998 on average, 0.92 at the
+worst row; rounding the reference's activations to bf16 as vLLM runs it moves them 15%), 8 - 9% faster on a 3090.
 
 Goldens against `tool/m5n_ref.py` (section 11), Q2: 97.9% of the short prompts' tokens with `--mode test`, 98.3% with
-`--incr 1`, 97.1% with `--batch 5`; long prompts (2.3K - 3.9K tokens) 96.4% with `--incr 1` and with `--batch 4`. The
+`--incr 1`, 97.1% with `--batch 5`; long prompts (2.3K - 3.9K tokens) 96.4% with `--incr 1` and 97.9% with `--batch 4`. The
 misses are near-ties (gaps of 0.1 or less).
 
 ## 3. Jobs and steps
@@ -820,7 +826,7 @@ loop:
 ```
 
 - `build(w)`: one decode token per decoding sequence of wave w ([next, draft, ..] when it may draft), then prompt chunks
-  up to 256 tokens in all (GLM, M5N: `step_tokens`), at most `prefill_budget` beside decode tokens, at most 64 logit rows /
+  up to 256 tokens in all (GLM, M5N and the QFN expert models: `step_tokens`), at most `prefill_budget` beside decode tokens, at most 64 logit rows /
   segments (GLM's and M5N's longer steps: 128). A chunk ends at the next cache point. Only positions its KV pages hold. A sequence in a step in flight is skipped.
 - Chained chunks (`prefill_overlap`, default 3 in flight per prompt, 1: off): while a prompt chunk runs, the prompt's
   next one starts on an idle wave that no other sequence calls home (its own it takes), so one chunk's GPU work overlaps
@@ -839,7 +845,7 @@ loop:
   every stream.
 - Waves (`waves`, 0: two per GPU for QFN with CPU experts, about four in all for DSF, GLM and M5N, one per GPU for dense
   models or when every expert fits):
-  each has fixed per-stage workspaces sized for 256 tokens (GLM, M5N: `step_tokens`), so the count is fixed at startup. The streams are spread
+  each has fixed per-stage workspaces sized for 256 tokens (GLM, M5N and the QFN expert models: `step_tokens`), so the count is fixed at startup. The streams are spread
   evenly over them. More waves than needed only add weight reads; a count that is not a multiple of the GPUs convoys.
 - Waves in use (QFN with `waves` 0): while the CPU has little to do for them, the decoding sequences share one wave per GPU
   (a step reads each weight once for all of them) and the other waves are for prompts; where CPU experts leave gaps, every
@@ -1067,10 +1073,12 @@ tokens.
 
 ## 8. Kernels
 
-- `rt/ops.cu`: norms, float-weight GEMV / tensor-core GEMM (GR, router, n-gram), GR read/inject/write, causal conv,
-  GDN delta rule (per segment, the state in registers), RoPE, KV append, paged attention, QSA indexer, routing (fused
-  top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, the abliteration's edits (2.7), n-gram gate and conv, argmax, the vision encoder's f16
-  tensor-core GEMM and flash attention.
+- `rt/ops.cu`: norms, float-weight GEMV / tensor-core GEMM (GR, router, n-gram), GR read/inject/write, causal conv
+  (but the dense models', a segment of 64 tokens or more in 8 runs, a warp each), GDN delta rule (per segment, the state
+  in registers; in steps of 64 tokens or more, a segment of 16 or more without checkpoints or undo-log rows to run
+  again in chunks of 32 tokens, WY form, f32, the state in shared memory), RoPE, KV append, paged attention, QSA
+  indexer, routing (fused top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, the abliteration's edits (2.7),
+  n-gram gate and conv, argmax, the vision encoder's f16 tensor-core GEMM and flash attention.
   Attention (`op_attn`, QFN and the dense models, every step size) works in tiles of up to 128 rows: up to 32 consecutive
   queries of a segment times the q heads that share a KV head (the 35B 16 x 8, Flash Next 10 x 12, the 27B 21 x 6), so a
   key is read once for all of them. q.K and P V run on the tensor cores with 16-bit operands under an online softmax, the
@@ -1079,8 +1087,12 @@ tokens.
   the step's other rows, a thread block taking several where there are many rows; in larger steps as many as fill the GPU
   best, a block each. With QSA a tile reads every block one of its queries keeps
   (`k_attn_sets`: neighbours keep mostly the same ones), each query masked to its own.
-  QSA's scores: a block a key range and, above 16 tokens a step, up to 32 queries; then an exact radix selection of the
-  512 best (`k_idx_top`), which ranks the last candidates directly once few are left.
+  QSA's scores on the tensor cores (`k_idx_scores`): the f32 block keys and q's rows (a query's 4 heads) each as two f16
+  parts, the f16 rounding and what that leaves times 2048, the three larger products summed in f32, about f32's precision
+  (a query's sums the same bits whatever its step holds, though not the same on every GPU generation); a block per 32
+  queries and every 128th page of block keys, 258 queries a pass (the scores' buffer, which `op_attn`'s block lists share,
+  a pass per 86 tiles). Then an exact radix selection of the 512 best (`k_idx_top`), which ranks the last candidates
+  directly once few are left.
   The 35B's GR reads of up to 16 tokens over q8_0 weights take three launches instead of eight, with the same bits:
   the norm with its int8 activations, the down projection with its SiLU and the inject weights (`op_gr_down`), the up
   projection with the gated mix (`op_gr_up`; a GEMV and `op_gr_mix` where the up weights have another type). In a recorded
@@ -1090,8 +1102,8 @@ tokens.
   over the GGUF integer formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV, and the grouped
   experts on the tensor cores for steps of 32 tokens or more (Inkling, GLM, DSF, M5N: 64; DSF's MXFP4 experts stay in GEMVs,
   no faster there at a prompt step's 4 rows an expert), which read each expert's weights once:
-  experts with up to 16 rows in a tile of 16, the others in tiles of 32, both from a list of the step's tiles
-  (`cu_mma_tiles`, `cu_mma_grouped`); NVFP4 ones on sm_120 in 4 bits, weights and activations (`fp4_parts`, `cu_fp4`:
+  an expert's rows in tiles of 64 but for its last 32 or fewer, in a tile of 32 or 16, from three lists of the step's
+  tiles (`cu_mma_tiles`, `cu_mma_grouped`; 64-row tiles read and decode a block of weights once for twice the rows); NVFP4 ones on sm_120 in 4 bits, weights and activations (`fp4_parts`, `cu_fp4`:
   cuda/README.md). `Model::gemm` picks GEMV up to 16
   rows (32 for outputs <= 4096 wide), MMA above; Inkling's, GLM's and M5N's GEMV up to 8 rows, MMA in 32-row tiles up to 32
   (`CU_MMA32`), 128-row tiles above. The dense models' (`dn::Model::gemm`) takes the matrices of one input together: up
@@ -1118,9 +1130,10 @@ tokens.
   and write; GDP's recurrence as `k_kda`'s: a block per (head, 32 of its 64 state columns, segment), 8 groups of 32
   threads holding their 16 x 32 of the state in registers for the whole segment, a token three delta steps and its
   output; the gated norm; the step's K, V and index keys into the pages; the indexer's scores of queries past 2048
-  positions, 16 a pass over the whole context (a block per 32 keys and 8 queries; for 1 or 2, per 64 keys and query),
-  then an exact selection of each one's best 2048 (`k_idx_top`: the 2048th key, then the keys above it and the first of
-  its ties, in order); attention as GLM's (q.K and P V on the tensor cores in f16, a block per token and split of the
+  positions, 32 a pass over the whole context, on the tensor cores (the keys in f16, q's rows of a query's 4 heads as
+  two f16 parts, its rounding and what that leaves, f32 sums; a block per 32 queries and every 128th tile of 64 keys, a
+  warp per 4 queries; a query's scores the same bits in any step), then an exact selection of each one's best 2048
+  (`k_idx_top`: the 2048th key, then the keys above it and the first of its ties, in order); attention as GLM's (q.K and P V on the tensor cores in f16, a block per token and split of the
   keys, 32 keys a tile; 32 splits at up to 2 tokens, 1 above 128; `k_attn_join`); routing (a warp a token) and the
   resident experts' plan; relu2; the resident experts' weighted gather and the latent's norm. Its quantized matrices and
   experts go through fbcu (`Model::gemm` as GLM's), the f32 ones `op_gemvf` / `op_gemmf`. `rt/m5n_vision.cu`: the

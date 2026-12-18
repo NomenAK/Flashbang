@@ -40,9 +40,12 @@ void cu_gemm_few(int w, const CuMats& ms, size_t ldw, CuAct a, int M, int K);
 // ldw bytes) with the activation rows of positions off[g] .. off[g + 1] (rows[p], or p if rows is null) into C[p][N]
 void cu_gemv_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
                      int gmax, CuAct a, float* C, int N, int K);
-// the same on the tensor cores (for prompt-sized steps; N % 128 == 0), with cu_quant's CU_GROUPED activations: k_mma with groups
-// of up to 16 rows in a tile of 16, larger ones in tiles of 32, or k_fp4 (cu_fp4). rmax bounds the groups' rows together.
-// tiles: cu_mma_tiles' (2 + gmax + rmax / 8 ints), the same where cu_fp4 is
+// the same on the tensor cores (for prompt-sized steps; N % 128 == 0), with cu_quant's CU_GROUPED activations: k_mma with a
+// group's rows in tiles of 64 (each weight read and dequantized once for them) but for the last 32 or fewer, in a tile of 32 or
+// 16, or k_fp4 (cu_fp4). rmax bounds the groups' rows together. tiles: cu_mma_tiles' (cu_mma_tiles_ints), the same where cu_fp4 is
+inline int cu_mma_tiles_ints(size_t gmax, size_t rmax) {
+    return (int)(3 + 3 * gmax + rmax / 8);
+}
 void cu_mma_tiles(int w, int K, const int* ng, const int* off, int gmax, int* tiles);
 void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const int* tiles, const int* gslot, const int* off,
                     const int* rows, int gmax, int rmax, CuAct a, float* C, int N, int K);

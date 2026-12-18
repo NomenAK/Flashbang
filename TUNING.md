@@ -394,6 +394,62 @@ python tool\load.py --n 16                                        the same throu
   traced chunk of the 35B Q3 used 143 of 256 experts a layer, half of them for 4 rows or fewer), then the GDN mixers.
   `trace.py layers --prefill` shows which. `prefill_budget` caps prompt tokens beside decode tokens; lowering it tends to
   hurt.
+  Mistral 5 Nano on two RTX 3090s (PCIe 4 x16, EPYC 7702P; `bench --streams 1 --gen 16 --preload wait`, prompts of 1K /
+  4K / 16K / 64K tokens, the expert statistics restored before each run), seconds to the first token:
+
+  | | 1K | 4K | 16K | 64K |
+  |---|---|---|---|---|
+  | Q2, all resident, steps of 1024 (auto) | 0.43 | 1.19 | 4.32 | 18.2 |
+  | Q2, `step_tokens 256` | 0.39 | 1.40 | 5.60 | 23.6 |
+  | Q2, steps of 2048 (a build with `MTX` 2048) | 0.44 | 1.31 | 4.24 | 17.3 |
+  | Q4, a fifth of its experts on the CPU, 256 (auto), first time | 1.36 | 3.12 | 7.60 | 26.0 |
+  | Q4, `step_tokens 1024`, first time | 3.03 | 5.57 | 10.8 | 29.4 |
+  | Q4, 256, `promote 0` | 1.27 | 4.69 | 16.9 | 65.1 |
+
+  With every expert resident it is the GPUs' kernels, and steps of 1024 read each weight a quarter as often; past that
+  little is left. With experts on the CPU a longer step's workspaces cost resident experts and its CPU legs grow with it,
+  and promotions (RUNTIME.md 6.3) count most: the prompt's routing moves its experts in as it reads. `prefill_overlap`
+  6 and `waves` 6 or 8 moved Q4's 16K and 64K by under 5%. Where the GPU time goes (Q2, 64K, `nsys profile
+  --trace=cuda,nvtx --cuda-graph-trace=node`): routed experts 30%, the dense Q8_0 matrices 23%, the indexer 17.5% (its
+  share grows with the context: 10% at 16K), GDP's recurrence 13%, relu2 and the experts' input quantization 6.6%,
+  attention 3%. The indexer has since moved to the tensor cores: scoring and selection for a step of 1024 at 63K
+  positions take 5.7 ms a layer on a 3090 instead of 15.4.
+  The 35B and Flash Next on a Ryzen 9 5950X (DDR4-3200) with a 4090 and a 3090 (`bench --streams 1 --gen 16 --mtp 0
+  --preload wait`, the expert statistics restored before each run), seconds to the first token:
+
+  | | 4K | 16K |
+  |---|---|---|
+  | 35B Q2 on the 3090, every expert resident, steps of 256 | 1.32 | 5.97 |
+  | 35B Q2, 3090, steps of 1024 | 0.95 | 4.47 |
+  | 35B Q2, 3090, 1024, the indexer on the tensor cores | | 3.92 |
+  | 35B Q2 on the 4090, 1024 (old indexer / tensor cores) | 0.48 / 0.46 | 2.10 / 1.90 |
+  | 35B Q4 on the 4090, 6879 of 10240 experts resident, 256 | 1.51 | 6.32 |
+  | 35B Q4, 4090, 1024 (6444 resident) | 1.23 | 4.66 |
+  | 35B Q4, 4090, 1024, `expert_policy hybrid`, `expert_upload_rows 8` | | 6.20 |
+  | 35B Q4, 4090, 1024, `expert_policy upload` | 4.53 | 17.7 |
+  | 35B Q4 on the 3090, 7878 resident, 256 | 1.50 | 6.24 |
+  | 35B Q4, 3090, 1024 (7494 resident) | 1.15 | 4.67 |
+  | Flash Next Q2 on both, every expert resident, 256 | | 4.98 |
+  | Flash Next Q2, both, 1024 | | 4.06 |
+  | 35B Q2, 3090, 1024, then 64-row expert tiles and the chunked GDN | 0.83 | 3.54 |
+  | 35B Q4, 4090, 1024, the same (6493 resident) | 1.18 | 4.30 |
+  | Flash Next Q2, both, 1024, the same | 1.00 | 3.75 |
+
+  A Q4 prompt's routings land 95 - 98% on resident experts; the CPU legs read the rest's weights, about 8 GB a step,
+  once a step whatever their rows, so steps of 1024 read them a quarter as often. Their workspaces cost the 3090 384
+  experts and decoding 2% (106.1 against 108.1 tok/s, 256 tokens after a 1K prompt; Flash Next Q2 98.6 against 99.2).
+  Steps of 2048 (a build with `MTX` 2048) lost: the Q4 on the 4090 kept about 500 fewer experts and took 5.13 s at 16K.
+  Moving the misses to the GPU instead loses here: a layer's copies wait for its routing, and the upload policies'
+  evictions copy as much back (hybrid: 12.7 GiB each way for a 16K prompt). So did streaming without evictions (a
+  prototype: each layer's most routed cold experts in pinned RAM, copied into two VRAM halves a layer ahead, their rows
+  run there): 1, 2 and 4 GiB streamed took 4.69, 5.25 and 6.86 s at 16K against 4.59. Both GPUs sit on PCIe 4.0 x8
+  links here (13.3 GB/s from pinned memory), and the copies read the same dual-channel DDR4 as the CPU legs (a
+  pageable-to-pinned memcpy reaches 19 GB/s). The experts' grouped tensor-core tiles of 64 rows (`fbcu -g 256 -n 1024
+  -k 2048 -p mma` on the 3090: 1.2 - 1.55 times as fast for experts of 33 to 128 rows, the same below) took 0.08 s off
+  the Q2's 16K and 0.11 s off the Q4's. The GDN layers in chunks (`check_gdn`, a layer's 1024 tokens with the state in
+  bf16: 480 µs instead of 1158 on the 3090, 171 instead of 874 on the 4090) took 0.31 s more off the Q2's 16K and 0.29
+  off the Q4's. The dense models' matrices leave them less to gain: at 16K the 27B Q2 on the 4090 took 6.65 s instead of
+  7.21, the 9B Q4 on the 3090 4.71 instead of 4.94.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own
   (RUNTIME.md 4, 5) and a GPU keeps at most `prefill_kernels` of a prompt's kernels in flight, so a long prompt does
   not set every stream's pace. With most experts resident the GPU is what they share: QFN Q2 on a 4090 + 3090, 20

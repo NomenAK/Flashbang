@@ -340,7 +340,7 @@ struct Model {
         ng = (int*)dv(1, "workspace: ng");
         gslot = (int*)dv(NE, "workspace: gslot");
         goff = (int*)dv(NE + 1, "workspace: goff");
-        tiles = (int*)dv(2 + NE + T2 * TOPK / 8, "workspace: tiles");
+        tiles = (int*)dv(cu_mma_tiles_ints(NE, T2 * TOPK), "workspace: tiles");
         nmiss = (int*)dv(1, "workspace: nmiss");
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
     }

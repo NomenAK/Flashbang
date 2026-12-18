@@ -36,7 +36,7 @@ using qfn::Wt;
 using XCache = ExpertCacheT<NL, NE, FF, DL>;   // (blocks without a MoE: none); bundles [up | down], in the latent
 
 inline int &TMAX = step_tokens, &LMAX = step_rows;   // tokens, logit rows a step
-constexpr int QC = 16;                // indexer queries a pass (its score rows)
+constexpr int QC = 32;                // indexer queries a pass (its score rows)
 inline int& CTX = context_tokens;
 constexpr int GC = GQ + GKW + GVW;    // GDP convolution channels: q | k | v
 constexpr size_t GS = (size_t)GH * GK * GV;   // a GDP layer's state
@@ -90,7 +90,7 @@ struct Model {
     int *pos, *ng, *gslot, *goff, *rows, *tiles, *nmiss;
     float *xf, *hg, *ys;      // the FFN input, the shared expert's (a dense block's) hidden rows and output
     float *zl, *yg, *rn, *yl; // the latent: the experts' input, the resident experts' sum, its norm, its projection up
-    float *gu, *hh, *yd;      // the resident experts' up rows, hidden rows, output rows
+    float *gu, *yd;           // the resident experts' up rows (then their hidden rows, in place), output rows
     float *Rg, *xh;           // the head's rows
     float* logits = nullptr;
     Meta* md;
@@ -282,13 +282,12 @@ struct Model {
         const size_t A2 = a2();
         wts = dv(A2, "workspace: wts");
         gu = dv(A2 * FF, "Expert up rows");
-        hh = dv(A2 * FF, "Expert hidden rows");
         yd = dv(A2 * DL, "Expert output rows");
         ids = (int*)dv(A2, "workspace: ids");
         pos = (int*)dv(A2, "workspace: pos");
         rows = (int*)dv(A2, "workspace: rows");
         ng = (int*)dv(1, "workspace: ng");
-        tiles = (int*)dv(2 + NE + A2 / 8, "workspace: tiles");
+        tiles = (int*)dv(cu_mma_tiles_ints(NE, A2), "workspace: tiles");
         gslot = (int*)dv(NE, "workspace: gslot");
         goff = (int*)dv(NE + 1, "workspace: goff");
         nmiss = (int*)dv(1, "workspace: nmiss");
@@ -687,8 +686,8 @@ struct Model {
         } else {
             cu_gemv_grouped(xl.tg, xl.slab, xl.ldg, xl.bytes, ng, gslot, goff, rows, gmax, act, gu, FF, DL);
         }
-        m5n_relu2(gu, hh, (size_t)A * FF, clamp, st);
-        cu_quant(xl.td, hh, A, FF, act, mma ? CU_GROUPED : CU_AUTO);
+        m5n_relu2(gu, gu, (size_t)A * FF, clamp, st);
+        cu_quant(xl.td, gu, A, FF, act, mma ? CU_GROUPED : CU_AUTO);
         if (mma && cu_fp4(xl.td, FF) != cu_fp4(xl.tg, DL))
             cu_mma_tiles(xl.td, FF, ng, goff, gmax, tiles);
         if (mma)
@@ -800,8 +799,8 @@ struct Model {
         const Wt &eu = mtp.up, &ed = mtp.down;
         cu_quant(eu.type, zl, nf, DL, act);
         cu_gemv_grouped(eu.type, eu.p, eu.ld, eu.ld * FF, ng, gslot, goff, rows, gmax, act, gu, FF, DL);
-        m5n_relu2(gu, hh, (size_t)A * FF, clamp, st);
-        cu_quant(ed.type, hh, A, FF, act);
+        m5n_relu2(gu, gu, (size_t)A * FF, clamp, st);
+        cu_quant(ed.type, gu, A, FF, act);
         cu_gemv_grouped(ed.type, ed.p, ed.ld, ed.ld * DL, ng, gslot, goff, nullptr, gmax, act, yd, DL, FF);
         m5n_moe_gather(yd, pos, wts, yg, nf, st);
         m5n_latent_norm(yg, nullptr, nmiss, fp(lw.lnorm), eps, rn, nf, st);

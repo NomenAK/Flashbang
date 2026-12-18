@@ -138,7 +138,11 @@ void op_conv_silu(float* x, float* tail, size_t tstride, const float* w, int T, 
 void op_l2heads(float* x, int T, int ld, int heads, int hd, cudaStream_t st);
 // gated delta rule over each segment's tokens with its slot's state (S + slot * sstride); qkv rows
 // [q 16x128 | k 16x128 | v gv x128], v head h uses k head h % 16
-// the state S is in format sfmt (0 f32, 1 f16, 2 bf16; the math is f32), sstride in elements
+// the state S is in format sfmt (0 f32, 1 f16, 2 bf16; the math is f32), sstride in elements. In steps of gdn_chunk_t
+// tokens or more, segments of 16 or more without checkpoints (nor, with the undo log, its rows to run again) run in chunks
+// of 32 tokens (rt/ops.cu k_gdn_prep, k_gdnc; their rows of y hold the chunks' matrices until their output), the rest a
+// token at a time
+inline int gdn_chunk_t = 64;
 void op_gdn(const float* qkv, const float* b, const float* a, const float* A, const float* dtb, void* S, int sfmt, size_t sstride, float* y,
             int gv, int T, const Meta* m, cudaStream_t st);
 void op_gdn(const float* qkv, const float* b, const float* a, const float* A, const float* dtb, void* S, int sfmt, size_t sstride, float* y,
@@ -159,8 +163,8 @@ void op_kv_append(const float* k, const float* v, void* Kc, void* Vc, size_t kvs
                   cudaStream_t st);
 // causal attention of each query over its sequence's pages up to its position (nh q heads, nkv kv heads, 256), or
 // only over the blocks op_idx_select kept and its tail (sel, may be null); out *= sigmoid(gate in qg). At most nseg
-// segments; tmp: (MT + 2) * 8 * nh * 258 floats, sets (with sel): op_idx_select's scores, which it overwrites (large enough
-// up to 14 q heads a KV head)
+// segments; tmp: (MT + 2) * 8 * nh * 258 floats, sets (with sel): op_idx_select's scores, which it overwrites (a pass per
+// (MT + 2) / 3 tiles of queries)
 void op_attn(const float* q, const void* Kc, const void* Vc, size_t kvstride, int kvt, int nh, int nkv, const float* qg, float* out, int T,
              int nseg, int ctx, const Meta* m, const int* sel, cudaStream_t st, float* tmp, float* sets = nullptr);
 // the T tokens' raw indexer keys (IDIM each) into their pages (page p's region at Ic + p * IPAGE); then the key of each
@@ -168,7 +172,7 @@ void op_attn(const float* q, const void* Kc, const void* Vc, size_t kvstride, in
 void op_idx_append(const float* k, float* Ic, const float* kn, float eps, float base, int T, const Meta* m, cudaStream_t st);
 // per query past ITOP complete blocks: the ITOP blocks with the best sum over heads of relu(q_h . key) (ties to the
 // earlier block), in order, into sel[t * ITOP ..]; else sel[t * ITOP] = -1. q: IHEADS x IDIM a token, normed and rotated;
-// scores: (MT + 2) * idx_stride(ctx) floats
+// scores: (MT + 2) * idx_stride(ctx) floats (MT + 2 queries a pass, at any T); the sums on the tensor cores, near f32
 void op_idx_select(const float* q, const float* Ic, int* sel, int T, int nseg, int ctx, const Meta* m, cudaStream_t st, float* scores);
 // x += y (n floats): a residual
 void op_add(float* x, const float* y, size_t n, cudaStream_t st);
@@ -248,8 +252,10 @@ void op_f16_from_bf16(void* p, size_t n, cudaStream_t st);
 // heads (rows: patches in merge order, px a row; columns 2i, 2i + 1 of a head: its pair (i, i + 36); base 10000, turned
 // by the patch's row for i < 18, by its column after), 5 Y f16 after GELU (erf form), 6 Y f16 with Inkling's 2-D rotary
 // embedding on its q and k heads of 64 (rows: the CLS token at (0, 0), then patch (x, y) of rows of px at (x + 1, y + 1);
-// columns 2i, 2i + 1 of a head a pair, base 10000 over 32, turned by x for i < 16, by y after)
-void op_hgemm(const void* X, const void* W, const float* b, void* Y, int M, int N, int K, int epi, int px, cudaStream_t st);
+// columns 2i, 2i + 1 of a head a pair, base 10000 over 32, turned by x for i < 16, by y after). With S, W is int8 and S
+// its f16 scales, one a row and 32 k ([N][K / 32]: Q8_0's blocks, the scales apart)
+void op_hgemm(const void* X, const void* W, const float* b, void* Y, int M, int N, int K, int epi, int px, cudaStream_t st,
+              const void* S = nullptr);
 // an RGB image (h x w x 3 bytes) as f16 rows of 16 x 16 patches ([3][16][16], (v / 255 - 0.5) / 0.5), each twice (1536
 // wide: for split weights), in merge order: the 2 x 2 blocks of patches row-major, each block's patches row-major
 void op_vis_patches(const uint8_t* img, int h, int w, void* out, cudaStream_t st);

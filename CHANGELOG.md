@@ -6,7 +6,23 @@ settings, packages or the engine protocol.
 
 ## [Unreleased]
 
+### Added
+
+- Mistral 5 Nano's vision encoder in 8 bits (Vision in 8 bits, in the model's settings, off by default): 1.8 GB of
+  VRAM instead of 3.3 for experts or context, its image tokens within a few percent of the f16 encoder's.
+
 ### Changed
+
+- Mistral 5 Nano reads long prompts faster (its indexer on the tensor cores: 2.7 times as fast at 64K tokens), and keeps
+  about 100 more experts in VRAM where they don't all fit.
+
+- The 35B and Flash Next read prompts in steps of up to 1024 tokens, also where experts spill to the CPU (still 256 with
+  DFlash2 drafts), their indexer runs on the tensor cores, and their GDN layers take a long step in chunks. The first
+  token after 16K tokens comes 41% sooner for the 35B Q2 on a 3090 (3.5 s instead of 6.0), 32% for the 35B Q4 on a 4090
+  with a third of its experts on the CPU (4.3 s instead of 6.3), and 25% for Flash Next Q2 on a 4090 and a 3090. Decoding
+  is about 2% slower where experts spill.
+
+- The 27B and the 9B read long prompts 5 - 8% faster, their GDN layers too taking a long step in chunks.
 
 - Loop story asks for stories with a plot and an end, still describing the cats and where they are as they go: its old
   prompt asked for every sentence to say which cat, what it looks like, what it does and where, and to keep going, so

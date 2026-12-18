@@ -1390,15 +1390,21 @@ int main(int argc, char** argv) {
     auto run = [&](auto arch) -> int {
     using A = decltype(arch);
     const bool dense = info->arch == Arch::DENSE;
-    if (A::glm || A::m5n) {   // its longer prompt steps (their workspaces too) where the GPUs hold the whole model: every expert read serves more rows
+    const bool dream35 = info == &qwen4_35b && dreamer && cfg.b("dream");   // Residual view paints the 35B from the drafter's taps
+    const bool want_df = cfg.b("dflash") || (cfg.s("dflash") == "auto" && (info == &qwen38_flash_next || A::glm || dream35));
+    // longer prompt steps (their workspaces too): every expert read serves more rows. GLM's and M5N's where the GPUs hold the
+    // whole model; QFN's also where experts spill, its CPU legs then reading each one a quarter as often (TUNING.md, Prefill).
+    // QFN's keep 64 logit rows, and 256 tokens with a DFlash2 drafter (its rings hold a window and a step)
+    if (A::glm || A::m5n || (A::qfn && !dense && !(cfg.b("mtp") && want_df))) {
         size_t need = 0, have = 0;
         for (auto& [name, t] : tc.model.t)
             need += t.size;
         for (int d = 0; d < ndev; d++)
             have += gpu_info(gperm[d]).total;
         const int n = cfg.i("step_tokens");
-        step_tokens = std::clamp(n > 0 ? n : need * 1.2 < have ? MTX : MT, MT, MTX);
-        step_rows = step_tokens > MT ? MSX : MS;
+        step_tokens = std::clamp(n > 0 ? n : A::qfn || need * 1.2 < have ? MTX : MT, MT, MTX);
+        if (!A::qfn)
+            step_rows = step_tokens > MT ? MSX : MS;
     }
     cu_fp4_parts = std::clamp(cfg.i("fp4_parts"), 0, 2);
     const int TMAX = A::glm || A::m5n ? step_tokens : qfn::TMAX, LMAX = A::glm || A::m5n ? step_rows : qfn::LMAX;   // tokens, logit rows a step
@@ -1431,8 +1437,6 @@ int main(int argc, char** argv) {
     // the DFlash2 drafter (dfl::Flash, A3B, D27): its manifest joins the model's (on the last GPU, beside the
     // head), in place of the MTP layer; its shape must be the one rt/dflash.cu's kernels are for
     bool has_df = false;
-    const bool dream35 = info == &qwen4_35b && dreamer && cfg.b("dream");   // Residual view paints the 35B from the drafter's taps
-    const bool want_df = cfg.b("dflash") || (cfg.s("dflash") == "auto" && (info == &qwen38_flash_next || A::glm || dream35));
     if ((A::qfn || A::glm) && cfg.b("mtp") && want_df && mode != "kbench") {
         const string dp = fbr::model_part(manifest, "dflash");
         const bool got = tc.model.load(dp, false, direct);
@@ -1544,6 +1548,8 @@ int main(int argc, char** argv) {
             venc.dev = most_sms(ndev);
 
         venc.max_tok = std::max(8, cfg.i("vision_max_tokens"));
+        if constexpr (requires { venc.q8; })
+            venc.q8 = cfg.b("vision_q8");
         if (venc.load(vp, direct))
             vis_bytes = venc.bytes();
         if (vis_bytes && venc.nout != (dense ? dn::D : A::D)) {

@@ -136,7 +136,7 @@ int main(int argc, char** argv) {
     CK(cudaMalloc((void**)&dng, 4));
     CK(cudaMalloc((void**)&doff, (NG + 1) * 4));
     CK(cudaMalloc((void**)&dslot, NG * 4));
-    CK(cudaMalloc((void**)&dtiles, (2 + NG + Mmax / 8) * 4));
+    CK(cudaMalloc((void**)&dtiles, cu_mma_tiles_ints(NG, Mmax) * 4));
     CK(cudaMemcpy(dng, &NG, 4, cudaMemcpyHostToDevice));
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);

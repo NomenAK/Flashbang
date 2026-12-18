@@ -2103,9 +2103,11 @@ template <int T, int BMT> static void mma_g(const uint8_t* W, size_t ldw, CuAct 
 
 template <int T> static void launch_mg(const uint8_t* W, size_t ldw, size_t wstride, const int* tiles, const int* gslot, const int* off,
                                        const int* rows, int gmax, int rmax, CuAct a, float* C, int N, int K) {
-    mma_g<T, 16>(W, ldw, a, C, N, K, gmax, { tiles, tiles + 2, gslot, off, rows, wstride });
+    mma_g<T, 16>(W, ldw, a, C, N, K, gmax, { tiles, tiles + 3, gslot, off, rows, wstride });
     if (rmax > 16)
-        mma_g<T, 32>(W, ldw, a, C, N, K, rmax / 32 + std::min(gmax, rmax / 17), { tiles + 1, tiles + 2 + gmax, gslot, off, rows, wstride });
+        mma_g<T, 32>(W, ldw, a, C, N, K, std::min(gmax, rmax / 17), { tiles + 1, tiles + 3 + gmax, gslot, off, rows, wstride });
+    if (rmax > 32)
+        mma_g<T, 64>(W, ldw, a, C, N, K, rmax / 64 + std::min(gmax, rmax / 33), { tiles + 2, tiles + 3 + 2 * gmax, gslot, off, rows, wstride });
     if (!cu_recorder)
         CK(cudaGetLastError());
 }
@@ -2114,7 +2116,7 @@ void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const i
                     const int* rows, int gmax, int rmax, CuAct a, float* C, int N, int K) {
     if (cu_fp4(w, K))
         return fp4<true>(dim3(N / F4N, 1, gmax + rmax * cu_fp4_parts / F4M), W, ldw, a, C, 0, N, K,
-                         { tiles, tiles + 2, gslot, off, rows, wstride });
+                         { tiles, tiles + 3, gslot, off, rows, wstride });
 #define X(T)                                                                                                                               \
     if (w == T)                                                                                                                            \
         return launch_mg<T>(W, ldw, wstride, tiles, gslot, off, rows, gmax, rmax, a, C, N, K);
@@ -2122,23 +2124,35 @@ void cu_mma_grouped(int w, const uint8_t* W, size_t ldw, size_t wstride, const i
 #undef X
 }
 
-// one block, a thread per group. mt: tiles of mt rows, all in the first list (k_fp4's)
+// one block, a thread per group: a group's rows in tiles of 64 (the third list) but for the last 32 or fewer, in a tile of 32
+// (the second) or of 16 (the first). mt: tiles of mt rows, all in the first list (k_fp4's)
 __global__ void k_mma_tiles(const int* ng, const int* off, int gmax, int mt, int* tiles) {
-    __shared__ int n[2];
+    __shared__ int n[3];
     const int g = threadIdx.x;
-    if (g < 2)
+    if (g < 3)
         n[g] = 0;
     __syncthreads();
-    if (g < *ng) {
-        const int m = off[g + 1] - off[g], k = mt ? (m + mt - 1) / mt : m <= 16 ? 1 : (m + 31) / 32;
-        const bool big = !mt && m > 16;
-        const int p = atomicAdd(n + big, k) + (big ? gmax : 0);
+    auto put = [&](int c, int i0, int k) {   // k tiles of list c, the first at its tile size times i0
+        const int p = atomicAdd(n + c, k) + c * gmax;
         for (int i = 0; i < k; i++)
-            tiles[2 + p + i] = i << 16 | g;
+            tiles[3 + p + i] = (i0 + i) << 16 | g;
+    };
+    if (g < *ng) {
+        const int m = off[g + 1] - off[g], q = m / 64, r = m % 64;
+        if (mt)
+            put(0, 0, (m + mt - 1) / mt);
+        else {
+            if (q || r > 32)
+                put(2, 0, q + (r > 32));
+            if (r > 16 && r <= 32)
+                put(1, 2 * q, 1);
+            else if (r <= 16 && (r || !m))
+                put(0, 4 * q, 1);
+        }
     }
 
     __syncthreads();
-    if (g < 2)
+    if (g < 3)
         tiles[g] = n[g];
 }
 
