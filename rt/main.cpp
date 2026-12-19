@@ -814,7 +814,8 @@ static vector<Golden> read_goldens(const string& path) {
 }
 
 // The startup GEMV benchmark on each GPU, over the qkv weights of up to 12 GDN layers (~130 MB, more than any L2; DSF:
-// the q_b weights, ~350 MB): ms per weight matrix at 4 rows (the GEMV or the MMA, as the engine picks)
+// the q_b weights, ~350 MB; Muse Glimmer: the attention's q): ms per weight matrix at 4 rows (the GEMV or the MMA, as the
+// engine picks)
 static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, string name = "attn_qkv") {
     if (name == "attn_qkv" && !tc.model.find("blk.0.attn_qkv.weight"))
         name = "attn_qkv_gate";   // fused with the output gate's (llama.cpp's)
@@ -1754,7 +1755,7 @@ int main(int argc, char** argv) {
     };
 
     if (ndev > 1 && auto_split)
-        bench_gemv(tc, ndev, gemv_ms, A::gemv_weight());
+        bench_gemv(tc, ndev, gemv_ms, dense && dn::mg ? "attn_q" : A::gemv_weight());   // (Muse Glimmer has no GDN layers)
 
     // ---- the context, the slots and the KV pages, those left to auto (0). spare(d): GPU d's VRAM beside the whole model, its
     // workspaces and state, and slack (negative: that much short)

@@ -4,6 +4,13 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [Unreleased]
+
+### Fixed
+
+- Muse Glimmer 1.5 did not start on more than one GPU ("missing tensor blk.0.attn_qkv_gate.weight"): the startup
+  speed test of each GPU looked for weights only the Qwen models have.
+
 ## [0.16.0] - 2026-12-18
 
 ### Added
