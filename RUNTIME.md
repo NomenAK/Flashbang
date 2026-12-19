@@ -1184,9 +1184,10 @@ tokens.
   16 picked in shared memory). Its GEMMs are `Model::gemm`'s (the package's Q8_0 matrices through fbcu).
   `FB_DFLASH_DUMP=<file>` appends every step's rows' taps to the file and each block's drafts to `<file>.drafts`
   (drafting stays on while it does) for `tool/dflash_ref.py`.
-- `src/` (fbop): the CPU experts through its int8 kernels (`rt/cpugemm.h`), highest ISA by default (`FB_CPU_ISA`
-  caps it; `FB_CPU_DISPATCH=rows` prefers AVX2 for small calls on VNNI CPUs). `rt/glue.cpp` (baseline and AVX2):
-  sampling scans, SwiGLU, axpy, activation quantization.
+- `src/` (fbop): the CPU experts through its int8 kernels (`rt/cpugemm.h`), highest ISA by default (MXFP4 experts of up
+  to 64 rows on AVX-512 VNNI: a direct MXFP4 x Q8_0 micro-kernel; `FB_CPU_ISA` caps it; `FB_CPU_DISPATCH=rows` prefers
+  AVX2 for small calls on VNNI CPUs). `rt/glue.cpp` (baseline and AVX2): sampling scans, SwiGLU, axpy, activation
+  quantization.
 - **CUDA graphs** (`rt/graphs.h`, `cuda/launch.h`): at startup (and after a drain) every GPU job of up to `graphs`
   tokens records its launch plan per (job, T, wave) and is instantiated and uploaded; admission then closes.
   Unprepared shapes launch directly. Plans sharing a kernel sequence share an executable, updating only changed

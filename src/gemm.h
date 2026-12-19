@@ -1040,8 +1040,124 @@ template <class W, class A> void gemm_f32(const GemmArgs& g) {
         drive_packed<PathF32<W, A>>(g);
 }
 
+#if FB_ISA == FB_AVX512VNNI
+// MXFP4 x Q8_0 direct micro-kernel (K % 128 == 0): 4 blocks a step per column, unsigned q + 12 with abias
+template <int RM, int RN>
+FB_NOINLINE void mk_mxfp4_vnni(const uint8_t* const* a, const uint8_t* const* w, int k0, int k1, float* out, int ldo) {
+    const __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i*)kValuesFP4U8));
+    const __m512i mask15 = _mm512_set1_epi8(15);
+    const __m512i c12 = _mm512_set1_epi8(12);
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i rep4 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    __m512 acc[RM][RN];
+    for (int i = 0; i < RM; i++)
+        for (int j = 0; j < RN; j++)
+            acc[i][j] = _mm512_setzero_ps();
+    for (int k = k0; k < k1; k += 128) {
+        const int b = k / 32;
+        alignas(64) __m512i av_lo[RM], av_hi[RM], abias[RM];
+        alignas(64) __m512 as[RM];
+        __m128 da0;
+        for (int i = 0; i < RM; i++) {
+            const blk_q8_0* ab = (const blk_q8_0*)a[i] + b;
+            __m512i lo = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)ab[0].qs));
+            lo = _mm512_inserti32x4(lo, _mm_loadu_si128((const __m128i*)ab[1].qs), 1);
+            lo = _mm512_inserti32x4(lo, _mm_loadu_si128((const __m128i*)ab[2].qs), 2);
+            lo = _mm512_inserti32x4(lo, _mm_loadu_si128((const __m128i*)ab[3].qs), 3);
+            __m512i hi = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)(ab[0].qs + 16)));
+            hi = _mm512_inserti32x4(hi, _mm_loadu_si128((const __m128i*)(ab[1].qs + 16)), 1);
+            hi = _mm512_inserti32x4(hi, _mm_loadu_si128((const __m128i*)(ab[2].qs + 16)), 2);
+            hi = _mm512_inserti32x4(hi, _mm_loadu_si128((const __m128i*)(ab[3].qs + 16)), 3);
+            av_lo[i] = lo;
+            av_hi[i] = hi;
+            const __m512i s = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, c12, lo), c12, hi);
+            abias[i] = _mm512_sub_epi32(zero, s);
+            const __m128 da = _mm_setr_ps(f16(ab[0].d), f16(ab[1].d), f16(ab[2].d), f16(ab[3].d));
+            if constexpr (RM == 1)
+                da0 = da;
+            else
+                as[i] = _mm512_permutexvar_ps(rep4, _mm512_castps128_ps512(da));
+        }
+
+        for (int j = 0; j < RN; j++) {
+            const blk_mxfp4* wb = (const blk_mxfp4*)w[j] + b;
+            _mm_prefetch((const char*)(wb + 12), _MM_HINT_T0);
+            __m512i x = _mm512_castsi128_si512(_mm_loadu_si128((const __m128i*)wb[0].qs));
+            x = _mm512_inserti32x4(x, _mm_loadu_si128((const __m128i*)wb[1].qs), 1);
+            x = _mm512_inserti32x4(x, _mm_loadu_si128((const __m128i*)wb[2].qs), 2);
+            x = _mm512_inserti32x4(x, _mm_loadu_si128((const __m128i*)wb[3].qs), 3);
+            const __m512i qu_lo = _mm512_shuffle_epi8(lut, _mm512_and_si512(x, mask15));
+            const __m512i qu_hi = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(x, 4), mask15));
+            const __m128 ws4 = _mm_setr_ps(kE8M0Half.v[wb[0].e], kE8M0Half.v[wb[1].e], kE8M0Half.v[wb[2].e], kE8M0Half.v[wb[3].e]);
+            if constexpr (RM == 1) {
+                const __m512 sc = _mm512_permutexvar_ps(rep4, _mm512_castps128_ps512(_mm_mul_ps(ws4, da0)));
+                __m512i dot = _mm512_dpbusd_epi32(abias[0], qu_lo, av_lo[0]);
+                dot = _mm512_dpbusd_epi32(dot, qu_hi, av_hi[0]);
+                acc[0][j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), sc, acc[0][j]);
+            } else {
+                const __m512 ws = _mm512_permutexvar_ps(rep4, _mm512_castps128_ps512(ws4));
+                for (int i = 0; i < RM; i++) {
+                    __m512i dot = _mm512_dpbusd_epi32(abias[i], qu_lo, av_lo[i]);
+                    dot = _mm512_dpbusd_epi32(dot, qu_hi, av_hi[i]);
+                    acc[i][j] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_mul_ps(ws, as[i]), acc[i][j]);
+                }
+            }
+        }
+    }
+
+    for (int i = 0; i < RM; i++)
+        for (int j = 0; j < RN; j++)
+            out[i * ldo + j] += _mm512_reduce_add_ps(acc[i][j]);
+}
+
+template <int RM, int RN>
+FB_INLINE void mxfp4_cols(const GemmArgs& g, int n0, const uint8_t* const* ap, float (*pan)[256]) {
+    for (int j = 0; j < g.nb; j += RN) {
+        const uint8_t* wp[RN];
+        for (int jj = 0; jj < RN; jj++)
+            wp[jj] = g.W + (size_t)(n0 + j + jj) * g.ldw;
+        mk_mxfp4_vnni<RM, RN>(ap, wp, 0, g.K, &pan[0][j], 256);
+    }
+}
+
+// unlike drive_direct's fixed RM, picks rm in 1..5 to match the remaining rows (zero wasted lanes)
+static void drive_mxfp4_vnni(const GemmArgs& g) {
+    alignas(64) float pan[5][256];
+    for (int n0 = g.n0; n0 < g.n1; n0 += g.nb) {
+        for (int m0 = g.m0; m0 < g.m1;) {
+            const int rem = g.m1 - m0;
+            const int rm = rem >= 8 || rem == 5 ? 5 : rem >= 6 ? 3 : rem;   // zero wasted rows for every M >= 1
+            const uint8_t* ap[5];
+            for (int i = 0; i < rm; i++)
+                ap[i] = g.A + (size_t)(m0 + i) * g.lda;
+            memset(pan, 0, (size_t)rm * 256 * sizeof(float));
+            if (rm == 1)
+                mxfp4_cols<1, 8>(g, n0, ap, pan);
+            else if (rm == 2)
+                mxfp4_cols<2, 8>(g, n0, ap, pan);
+            else if (rm == 3)
+                mxfp4_cols<3, 4>(g, n0, ap, pan);
+            else if (rm == 4)
+                mxfp4_cols<4, 4>(g, n0, ap, pan);
+            else
+                mxfp4_cols<5, 4>(g, n0, ap, pan);
+            for (int i = 0; i < rm; i++)
+                store_row(g.out, pan[i], g.nb, g.C + (size_t)(m0 + i) * g.ldc + row_bytes(g.out, n0));
+            m0 += rm;
+        }
+    }
+}
+#endif
+
 template <class W, class A> void gemm_i8(const GemmArgs& g) {
     const int M = g.m1 - g.m0;
+#if FB_ISA == FB_AVX512VNNI
+    // measured on Zen 4 (7800X3D): direct VNNI beats packed MXFP4 up to 64 rows (expert GEMMs)
+    if constexpr (W::id == T_MXFP4 && A::id == T_Q8_0) {
+        if (M <= 64 && g.K % 128 == 0 && g.nb % 8 == 0)
+            return drive_mxfp4_vnni(g);
+    }
+#endif
 #if FB_ISA == FB_SSE42
     // measured on Westmere: one row direct (columns per tile by format); two direct only for the grid formats
     // (|q| <= 64), whose costly decodes make packing for two rows lose; more rows packed

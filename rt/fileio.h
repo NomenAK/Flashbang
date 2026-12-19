@@ -19,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 #include "heap.h"
 #ifdef _WIN32
@@ -334,6 +335,28 @@ inline bool write_file(const string& path, const uint8_t* src, size_t n, bool di
     return true;
 }
 
+// 4 KiB-aligned, default-initialized allocator so direct_io reads land in a blob without a bounce copy or zero-fill
+template <class T> struct PageAlloc {
+    using value_type = T;
+    using is_always_equal = std::true_type;
+    template <class U> struct rebind {
+        using other = PageAlloc<U>;
+    };
+
+    PageAlloc() = default;
+    template <class U> PageAlloc(const PageAlloc<U>&) {}
+    T* allocate(size_t n) {
+        if (n > SIZE_MAX / sizeof(T))
+            throw std::bad_array_new_length();
+        return (T*)heap::allocate(n * sizeof(T), AL);
+    }
+
+    void deallocate(T* p, size_t) noexcept { heap::release(p); }
+    template <class U> void construct(U* p) noexcept { ::new ((void*)p) U; }
+    template <class U, class... A> void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
+    template <class U> bool operator==(const PageAlloc<U>&) const { return true; }
+};
+
 // LRU of byte blobs by key, at most cap bytes (0: none kept). get() loads a missing key once: concurrent getters of a
 // key being loaded wait for that load, and a blob in use stays valid after its eviction (shared ownership). With a
 // score, insertions that ask for it evict the lowest scored blobs instead of the least recent. With pool, up to that
@@ -341,7 +364,8 @@ inline bool write_file(const string& path, const uint8_t* src, size_t n, bool di
 // NVMe read)
 struct BlobLru {
     heap::Tag tag = heap::Experts;
-    using Blob = shared_ptr<vector<uint8_t>>;
+    using Bytes = vector<uint8_t, PageAlloc<uint8_t>>;
+    using Blob = shared_ptr<Bytes>;
     mutex mu;
     list<pair<uint64_t, Blob>> lru;                                     // most recent first
     unordered_map<uint64_t, list<pair<uint64_t, Blob>>::iterator> at;   // key -> its place in lru
@@ -401,8 +425,8 @@ struct BlobLru {
                 }
         }
 
-        auto b = make_shared<vector<uint8_t>>(n);
-        mem_local(b->data(), n);   // on the node of this thread, which zeroed it
+        auto b = make_shared<Bytes>(n);
+        mem_local(b->data(), n);   // on the node of this thread (first-touch on the load/copy that follows)
         return b;
     }
 

@@ -9,7 +9,8 @@ int main() {
     const size_t bytes = 2 * ExpertCache::FF + ExpertCache::D;
     layer.bytes = 4096;
     auto payload = [&](int e) {
-        auto b = make_shared<vector<uint8_t>>(bytes);
+        auto b = make_shared<fio::BlobLru::Bytes>(bytes);
+        assert((uintptr_t)b->data() % fio::AL == 0);
         for (size_t i = 0; i < bytes; i++)
             (*b)[i] = (uint8_t)((e * 17 + i * 13) % 251);
         return b;
@@ -44,7 +45,7 @@ int main() {
             assert(swap.keep == (!cache.keep_host || !cache.dram[0]->find(swap.cold)));
             assert(map[swap.hot] == swap.slot && full[swap.cold] == -1);
             victims.push_back(gpu[swap.slot]);
-            auto b = make_shared<vector<uint8_t>>(bytes);
+            auto b = make_shared<fio::BlobLru::Bytes>(bytes);
             cache.fetch(0, swap, b->data());
             assert(*b == *payload(swap.hot));
             gpu[swap.slot] = b;
@@ -101,7 +102,7 @@ int main() {
     ExpertCache::Swaps preloaded;
     cache.choose(0, { cold }, 0, 1, preloaded, map, full);
     assert(!preloaded[0].keep);
-    vector<uint8_t> got(bytes);
+    fio::BlobLru::Bytes got(bytes);
     cache.fetch(0, preloaded[0], got.data());
     assert(got == *payload(cold) && cache.full_hits == 1 && cache.dram[0]->at.empty());
     assert(cache.duplicate_bytes() == 4 * layer.bytes);

@@ -396,7 +396,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
 
         const Layer& y = L[l];
         const size_t n = y.payload();
-        auto b = make_shared<vector<uint8_t>>(src, src + n);
+        auto b = dram[dom(swap.cold)]->blob(n);
+        memcpy(b->data(), src, n);
         dram[dom(swap.cold)]->put((uint64_t)l * NE + swap.cold, b);
     }
 
