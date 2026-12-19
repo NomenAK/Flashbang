@@ -112,6 +112,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     // the expert policy (expert_policy): misses computed on the CPU, or exchanged with the GPU cache
     bool upload = false;     // upload or hybrid: misses can be uploaded
     bool spare_slots = true; // CPU policy: spare slots for promotions (INK: none, every expert is resident)
+    int max_spares = SP;     // CPU policy: spare slots per layer (0 .. SP, expert_spares)
     bool hybrid = false;     // only for steps with a prompt segment of at least min_prefill tokens
     int min_prefill = 128;   // expert_upload_min
     int min_rows = 1;        // expert_upload_rows: fewer routed rows than this compute on the CPU
@@ -215,7 +216,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         dram.clear();
         for (size_t d = 0; d < lanes.size(); d++) {
             dram.push_back(make_unique<fio::BlobLru>());
-            dram.back()->pool = 16;
+            dram.back()->pool = 32;
             if (!upload)
                 dram.back()->score = [this](uint64_t k) { return dram_score((int)(k / NE), (int)(k % NE)); };
         }
@@ -535,15 +536,16 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     }
 
     // greedy fill of each GPU's capacity with the hottest experts of its layers (gpu_of[l]); returns the routings covered.
-    // CPU policy: a layer's first expert also takes its SP spare slots (for promotions; not without spares)
+    // CPU policy: a layer's first expert also takes its sp spare slots (for promotions; not without spares)
     uint64_t fill(const vector<int>& gpu_of, vector<size_t> cap, bool apply) {
+        const int sp = !upload && spare_slots ? std::clamp(max_spares, 0, SP) : 0;
         uint64_t hit = 0;
         int n[NL] = {};
         for (int i : order()) {
             const int l = i / NE, gd = gpu_of[l];
             if (!L[l].bytes)
                 continue;
-            const size_t need = L[l].bytes * (!upload && spare_slots && !n[l] ? 1 + SP : 1);
+            const size_t need = L[l].bytes * (sp && !n[l] ? 1 + sp : 1);
             if (cap[gd] < need)
                 continue;
 
@@ -557,8 +559,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             }
         }
 
-        for (int l = 0; l < NL && apply && !upload && spare_slots; l++)   // (ex.size() == NE would mean all resident)
-            for (int k = 0; n[l] && k < std::min(SP, NE - 1 - n[l]); k++) {
+        for (int l = 0; l < NL && apply && sp; l++)   // (ex.size() == NE would mean all resident)
+            for (int k = 0; n[l] && k < std::min(sp, NE - 1 - n[l]); k++) {
                 L[l].spares.push_back((int)L[l].ex.size());
                 L[l].ex.push_back(-1);
             }

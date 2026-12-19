@@ -1361,11 +1361,11 @@ int main(int argc, char** argv) {
         if (k.ends_with(".context_length"))
             native = atoi(v[0].c_str());
 
-    // the KV format (the choices are in KV_* order): DeepSeek's, Inkling's, GLM's and M5N's kernels have no FP8 KV, so e4m3 is
+    // the KV format (the choices are in KV_* order): DeepSeek's, Inkling's and GLM's kernels have no FP8 KV, so e4m3 is
     // f16 there (they had written f32 elements into pages sized for e4m3, four times past them)
     auto kv_format = [&] {
         const int k = cfg.choice("kv_format");
-        return (info->arch == Arch::DSF || info->arch == Arch::INK || info->arch == Arch::GLM || info->arch == Arch::M5N) && k == KV_E4M3
+        return (info->arch == Arch::DSF || info->arch == Arch::INK || info->arch == Arch::GLM) && k == KV_E4M3
                    ? (int)KV_F16
                    : k;
     };
@@ -1629,6 +1629,11 @@ int main(int argc, char** argv) {
         xc.upload = xc.hybrid = false;
     }
     xc.spare_slots = !A::ink;
+    auto set_spares = [&] {
+        const int s = cfg.i("expert_spares");
+        xc.max_spares = s < 0 ? (cfg.b("promote") ? A::XC::SP : 0) : std::clamp(s, 0, A::XC::SP);
+    };
+    set_spares();
     xc.keep_host = xc.upload && cfg.b("expert_host_copies");
     xc.min_rows = std::max(1, cfg.i("expert_upload_rows"));
     xc.min_prefill = std::max(1, cfg.i("expert_upload_min"));
@@ -3185,6 +3190,10 @@ int main(int argc, char** argv) {
                 continue;
 
             int n = std::min({ (int)q->pending.size(), cap - T, room });
+            if (cfg.b("prefill_balance") && n < (int)q->pending.size()) {   // equal chunks: as many as full ones take
+                const int np = (int)q->pending.size(), parts = (np + n - 1) / n;
+                n = (np + parts - 1) / parts;
+            }
             for (int k : q->keep)   // a chunk ends at a cache point
                 if (k > (int)q->toks.size()) {
                     n = std::min(n, k - (int)q->toks.size());
@@ -3869,6 +3878,7 @@ int main(int argc, char** argv) {
         for (auto& gm : graph_memory)
             gm.reset();
         mem_settings();
+        set_spares();
         kvt = kv_format();
         sfmt = cfg.choice("state_format");
         graph_max = cfg.i("graphs");

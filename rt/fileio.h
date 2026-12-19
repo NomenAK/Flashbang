@@ -392,7 +392,7 @@ struct BlobLru {
                 vector<pair<double, uint64_t>> v;
                 for (auto& e : lru)
                     v.push_back({ score(e.first), e.first });
-                const size_t m = std::min<size_t>(32, v.size());
+                const size_t m = std::min<size_t>(256, v.size());
                 std::partial_sort(v.begin(), v.begin() + m, v.end());
                 for (size_t i = m; i-- > 0;)
                     low.push_back(v[i].second);

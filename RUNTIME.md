@@ -680,24 +680,24 @@ MXFP4 values by ggml, without an importance matrix; MXFP4 as published (Q4, loss
 
 Sizes: dense weights 5.1 GiB (0.8 of it the embedding, in host memory); routed experts 27.6 GiB at Q2, 36.1 at Q3 and
 44.6 at Q4 (1.97, 2.58 and 3.19 MiB an expert); GDP state 24 MiB a sequence in f32 (12 in bf16) and 6.2 MiB of
-convolution tails, fixed; KV 10 KiB a token in f16. The Q2 on an RTX 4090 and an RTX 3090 holds all 14336 experts and
+convolution tails, fixed; KV 10 KiB a token in f16 (5 in e4m3). The Q2 on an RTX 4090 and an RTX 3090 holds all 14336 experts and
 decodes one stream at about 135 tokens/s with drafts, 90 without.
 
 State: a slot holds each GDP block's state (24 x 128 x 64) and convolution tails (the last 3 rows of q | k | v before
 the convolution, f32) in QFN's buffers; a KV page holds each attention block's K, V and index keys of its 128 positions,
-then the MTP layer's (no e4m3: `kv_format` e4m3 is f16 here). Any block may start a stage.
+then the MTP layer's (f32, f16, bf16 or e4m3). Any block may start a stage.
 
 The pipeline is GLM's (`rt/m5n.h` follows `rt/glm.h`): stages by block range; a block's jobs: pre_route (a MoE block's
 shortcut read, routing and the latent's input, ahead of the mixer), mixer, route (the FFN's read, the shared expert; a
-dense block's FFN), experts, combine
-(the latent's norm and projection up, the write); waves, the tensor cores for the resident experts from 64 tokens a step
-and the longer steps as GLM's (2.5), up to 4096 tokens (`step_tokens`), its GPU experts in passes of 1024 tokens
-with the routing's slot map of the step. Unlike GLM's: a read or a write is one kernel
-with constant gates, nothing a token computes (`m5n_read`, `m5n_write`); a MoE block reads the residual twice before its
-mixer, so the router and routed experts take the block's input, beside the mixer, and only the shared expert its output;
-a block without an FFN is a mixer job alone; the CPU legs move the 768-wide latent, not the width (`zl` out, the misses'
-weighted sum back into mapped memory, which `m5n_latent_norm` adds to the resident experts' before the norm); expert
-bundles are `[up | down]`; and the indexer scores single positions, not pools.
+dense block's FFN), experts, combine (the latent's norm and projection up, the write); waves, the tensor cores for the
+resident experts from 64 tokens a step and the longer steps as GLM's (2.5), up to 8192 tokens (`step_tokens`;
+`prefill_balance` cuts a long prompt in equal chunks); past 1024 tokens its resident experts run in lots of a pass's
+rows, each expert's weights read once a step. Unlike GLM's: a read or a write is one kernel with constant gates, nothing
+a token computes (`m5n_read`, `m5n_write`); a MoE block reads the residual twice before its mixer, so the router and
+routed experts take the block's input, beside the mixer, and only the shared expert its output; a block without an FFN
+is a mixer job alone; the CPU legs move the 768-wide latent, not the width (`zl` out, the misses' weighted sum back into
+mapped memory, which `m5n_latent_norm` adds to the resident experts' before the norm); expert bundles are `[up | down]`;
+and the indexer scores single positions, not pools.
 
 Drafts: the package's MTP layer (`mtp.manifest.txt`, `mistral5n.mtp.depth` 3; `Model::mtp_layer`), one block of a single
 stream on the last GPU, all of it resident there (`TensorCache::nextn` is `mtp.`: its 512 experts, MXFP4 in every quant,
@@ -866,8 +866,10 @@ loop:
 ```
 
 - `build(w)`: one decode token per decoding sequence of wave w ([next, draft, ..] when it may draft), then prompt chunks
-  up to 256 tokens in all (GLM, M5N and the QFN expert models: `step_tokens`), at most `prefill_budget` beside decode tokens, at most 64 logit rows /
-  segments (GLM's and M5N's longer steps: 128). A chunk ends at the next cache point. Only positions its KV pages hold. A sequence in a step in flight is skipped.
+  up to 256 tokens in all (GLM, M5N and the QFN expert models: `step_tokens`), at most `prefill_budget` beside decode
+  tokens, at most 64 logit rows / segments (GLM's and M5N's longer steps: 128; `prefill_balance`: a long prompt in equal
+  chunks, as many as full ones take). A chunk ends at the next cache point. Only positions its KV pages hold. A sequence
+  in a step in flight is skipped.
 - Chained chunks (`prefill_overlap`, default 3 in flight per prompt, 1: off): while a prompt chunk runs, the prompt's
   next one starts on an idle wave that no other sequence calls home (its own it takes), so one chunk's GPU work overlaps
   another's CPU experts and the GPUs pipeline a single prompt: with two waves on two GPUs they alternate, and the second
@@ -1013,7 +1015,8 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   prefill miss of about 9 rows costs about 5 reads, a decode miss 1.5), fading with a half-life of 32 decode steps'
   time (a step of T tokens counts 1 + T / 32, so a long prompt fades as fast as it ran). The scores start from the
   saved statistics and order every fill, so a reconfiguration keeps what was learned. Promotions (`promote`) run
-  alongside the steps: each layer has 8 spare slots, and per spare the j-th best non-resident expert replaces the
+  alongside the steps: each layer has up to 8 spare slots (`expert_spares`, default 8; `-1` uses 0 when `promote` is
+  off; fewer frees VRAM for more resident experts), and per spare the j-th best non-resident expert replaces the
   j-th worst resident one when their scores differ by more than 1.5 times their noise (the root of their sum), the
   largest margins first. Bundles go through a 32-bundle pinned ring to the h2d stream, then a patch of `dslot` on the
   layer's compute stream switches them in (earlier steps keep the old map, later ones the new). Freed slots are
@@ -1073,8 +1076,8 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   tokens instead of copying them, and other uses take such pages only when no empty one is left, the longest free
   first (a sequence's last pages before its first ones, which more prompts share). The empty pages are a stack, sorted
   whenever every page is free so they are handed out from 0 again (the UI's page table stays tidy).
-- Formats: `state_format` (bf16 default; f32, f16), `kv_format` (f16 default; f32, bf16, e4m3; DeepSeek's, Inkling's,
-  GLM's and M5N's kernels have no e4m3, so it is f16 for them).
+- Formats: `state_format` (bf16 default; f32, f16), `kv_format` (f16 default; f32, bf16, e4m3; DeepSeek's, Inkling's
+  and GLM's kernels have no e4m3, so it is f16 for them).
 - Context: `context` up to 1048576 (`KPS` pages; 0: auto, 6.1). `yarn_factor` / `yarn_original` apply static YaRN to
   every rotation (attention, MTP, indexer).
 - **Reconfiguration** (drain settings): with nothing in flight, graphs are destroyed, state and expert spaces are
@@ -1173,21 +1176,22 @@ tokens.
   context over blocks as decode attention does.
 - `rt/m5n.cu` (`rt/m5n_ops.h`): M5N's ops (a decode step's GDP mixer in one kernel, `m5n_gdp_fused`: convolution, L2
   norms, recurrence, gated norm and quantization; the reads, gated norm and relu2 quantize their output for fbcu). The
-  wide residual's read (a block a token)
-  and write; GDP's recurrence as `k_kda`'s: a block per (head, 32 of its 64 state columns, segment), 8 groups of 32
-  threads holding their 16 x 32 of the state in registers for the whole segment, a token three delta steps and its
-  output; the gated norm; the step's K, V and index keys into the pages; the indexer's scores of queries past 2048
-  positions, 32 a pass over the whole context, on the tensor cores (the keys in f16, q's rows of a query's 4 heads as
-  two f16 parts, its rounding and what that leaves, f32 sums; a block per 32 queries and every 128th tile of 64 keys, a
-  warp per 4 queries; a query's scores the same bits in any step), then an exact selection of each one's best 2048
-  (`k_idx_top`: the 2048th key, then the keys above it and the first of its ties, in order); attention as GLM's (q.K and P V on the tensor cores in f16, a block per token and split of the
-  keys, 32 keys a tile; 32 splits at up to 2 tokens, 1 above 128; `k_attn_join`); routing (a warp a token) and the
-  resident experts' plan; relu2; the resident experts' weighted gather and the latent's norm. Its quantized matrices and
-  experts go through fbcu (`Model::gemm` as GLM's), the f32 ones `op_gemvf` / `op_gemmf`. `rt/m5n_vision.cu`: the
-  encoder's patches, norms, SwiGLU and 2-D rotation; its GEMMs are the vision encoders' `op_hgemm`, its attention
-  `rt/flux.cu`'s `op_attn128`. `rt/glimmer_vision.cu`: Muse Glimmer's encoder's patches (in window order), position
-  embedding, LayerNorms, 2-D rotation and 2 x 2 merge, and its attention (heads of 96, q.K and P V on the tensor
-  cores, a block per 64 queries and head over the keys of their windows, or all of them); its GEMMs `op_hgemm`.
+  wide residual's read (a block a token) and write; GDP's recurrence as `k_kda`'s: a block per (head, 32 of its 64 state
+  columns, segment), 8 groups of 32 threads holding their 16 x 32 of the state in registers for the whole segment, a
+  token three delta steps and its output; the gated norm; the step's K, V and index keys into the pages; the indexer's
+  scores of queries past 2048 positions, 32 a pass over the whole context (past the graphs, up to the step's last
+  position, as many queries a pass as the score rows then hold), on the tensor cores (the keys in f16, q's rows of a
+  query's 4 heads as two f16 parts, its rounding and what that leaves, f32 sums; a block per 32 queries and every 128th
+  tile of 64 keys, a warp per 4 queries; a query's scores the same bits in any step), then an exact selection of each
+  one's best 2048 (`k_idx_top`: the 2048th key, then the keys above it and the first of its ties, in order); attention as
+  GLM's (q.K and P V on the tensor cores in f16, a block per token and split of the keys, 32 keys a tile; 32 splits at up
+  to 2 tokens, 1 above 128; `k_attn_join`); routing (a warp a token) and the resident experts' plan; relu2; the resident
+  experts' weighted gather and the latent's norm. Its quantized matrices and experts go through fbcu (`Model::gemm` as
+  GLM's), the f32 ones `op_gemvf` / `op_gemmf`. `rt/m5n_vision.cu`: the encoder's patches, norms, SwiGLU and 2-D
+  rotation; its GEMMs are the vision encoders' `op_hgemm`, its attention `rt/flux.cu`'s `op_attn128`.
+  `rt/glimmer_vision.cu`: Muse Glimmer's encoder's patches (in window order), position embedding, LayerNorms, 2-D
+  rotation and 2 x 2 merge, and its attention (heads of 96, q.K and P V on the tensor cores, a block per 64 queries and
+  head over the keys of their windows, or all of them); its GEMMs `op_hgemm`.
 - `rt/dflash.cu`: the DFlash2 drafter's ops: the taps, the context's K and V into the rings, the dynamic
   convolutions, q and k norms and rotation, the block attention (its context split over blocks, 2 key tiles each at
   least, and merged by the last, as Inkling's drafter's), the selector's walk over op_sample_cand's candidates (its top

@@ -418,6 +418,50 @@ int main() {
             for (int r = 0; r < Rtot; r++)
                 CHECK(!memcmp(&am[r * N256], &bm[r * N264], N256 * sizeof(float)));
             printf("GPU%d fbcu exact (cu_gemv_multi, k_gemv_q8_k768, k_gemv_g_mxfp4_k768)\n", device);
+
+            // 4. MXFP4 grouped MMA: bit-identical whether gmax is the group count (10) or a looser bound (20), and matches
+            // cu_gemv_grouped across group sizes {5, 16, 17, 32, 33, 64, 65, 130, 150, 175}
+            const int NGm = 10, gm_sz[10] = { 5, 16, 17, 32, 33, 64, 65, 130, 150, 175 };
+            int gm_off[11] = { 0 }, gm_gs[10] = { 3, 7, 1, 5, 0, 6, 2, 4, 9, 8 };
+            for (int g = 0; g < NGm; g++)
+                gm_off[g + 1] = gm_off[g] + gm_sz[g];
+            const int Rmg = gm_off[NGm];
+            const size_t wstr_mg = ((size_t)N256 * ldm + 4095) & ~(size_t)4095;
+            uint8_t* Wmg = alloc<uint8_t>(NGm * wstr_mg + 16);
+            vector<uint8_t> hwmg(NGm * wstr_mg + 16);
+            for (size_t j = 0; j < hwmg.size(); j++)
+                hwmg[j] = (uint8_t)((j * 151 + (j >> 5)) & 0xff);
+            for (int g = 0; g < NGm; g++)
+                for (int r = 0; r < N256; r++)
+                    for (int b = 0; b < 24; b++)
+                        hwmg[(size_t)g * wstr_mg + (size_t)r * ldm + b * 17] = (uint8_t)(122 + ((g * 7 + r + b) & 7));
+            CK(cudaMemcpy(Wmg, hwmg.data(), hwmg.size(), cudaMemcpyHostToDevice));
+            float* Xmg = alloc<float>((size_t)Rmg * K7);
+            fill(Xmg, (size_t)Rmg * K7);
+            CuAct actmg{ alloc<int8_t>((size_t)Rmg * K7), alloc<float>((size_t)Rmg * K7 / 32), nullptr };
+            cu_quant(mxfp4, Xmg, Rmg, K7, actmg, CU_GROUPED);
+            int *dngm = alloc<int>(1), *dgsm = alloc<int>(NGm), *doffm = alloc<int>(NGm + 1);
+            int* dtiles = alloc<int>(cu_mma_tiles_ints(20, Rmg));
+            CK(cudaMemcpy(dngm, &NGm, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dgsm, gm_gs, sizeof(gm_gs), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(doffm, gm_off, sizeof(gm_off), cudaMemcpyHostToDevice));
+            float *Cmg10 = alloc<float>((size_t)Rmg * N256), *Cmg20 = alloc<float>((size_t)Rmg * N256),
+                  *Cref = alloc<float>((size_t)Rmg * N256);
+            cu_mma_tiles(mxfp4, K7, dngm, doffm, 10, dtiles);
+            cu_mma_grouped(mxfp4, Wmg, ldm, wstr_mg, dtiles, dgsm, doffm, nullptr, 10, Rmg, actmg, Cmg10, N256, K7);
+            cu_mma_tiles(mxfp4, K7, dngm, doffm, 20, dtiles);
+            cu_mma_grouped(mxfp4, Wmg, ldm, wstr_mg, dtiles, dgsm, doffm, nullptr, 20, Rmg, actmg, Cmg20, N256, K7);
+            cu_gemv_grouped(mxfp4, Wmg, ldm, wstr_mg, dngm, dgsm, doffm, nullptr, NGm, actmg, Cref, N256, K7);
+            CK(cudaStreamSynchronize(cudaStreamPerThread));
+            equal(Cmg10, Cmg20, (size_t)Rmg * N256);
+            auto v_mma = read(Cmg20, (size_t)Rmg * N256), v_ref = read(Cref, (size_t)Rmg * N256);
+            double max_abs = 0, max_ref = 0;
+            for (size_t i = 0; i < v_mma.size(); i++) {
+                max_abs = std::max(max_abs, fabs((double)v_mma[i] - v_ref[i]));
+                max_ref = std::max(max_ref, fabs((double)v_ref[i]));
+            }
+            CHECK(max_abs / std::max(max_ref, 1e-30) < 1e-4);
+            printf("GPU%d fbcu exact (MXFP4 grouped MMA, gmax 10 vs 20, rel %.2e)\n", device, max_abs / std::max(max_ref, 1e-30));
             for (void* p : allocations)
                 CK(cudaFree(p));
             allocations.clear();

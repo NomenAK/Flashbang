@@ -67,10 +67,25 @@ void m5n_route(const float* lg, const float* b, float scale, int T, int* ids, fl
 void m5n_moe_plan(const int* ids, const int* slot, int T, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss, cudaStream_t st);
 // h = max(0, c tanh(x / c))^2, n values (h may be x)
 void m5n_relu2(const float* x, float* h, size_t n, float c, cudaStream_t st);
-// m5n_relu2 fused with int8 per-32 quantization into (aq, as) (n % 32 == 0)
-void m5n_relu2_quant(const float* x, int8_t* aq, float* as, size_t n, float c, cudaStream_t st);
+// m5n_relu2 fused with int8 per-32 quantization into (aq, as) (n % 32 == 0); rn (device): only the first *rn - r0 rows
+// of cols values (0 .. n / cols; null: all n)
+void m5n_relu2_quant(const float* x, int8_t* aq, float* as, size_t n, float c, cudaStream_t st, const int* rn = nullptr, int r0 = 0,
+                     int cols = 1);
 // yg[t] = sum over the token's resident experts k of wts[t][k] yd[pos[t][k]] (rows of 768; pos -1: not resident)
 void m5n_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st);
+// resident experts in lots of LA rows (ascending expert id, token order; counted by chunks of M5N_LOT_TOKENS, at most
+// M5N_NLOT_MAX lots): per lot lng[k], lgs[k][NE], loff[k][NE + 1]; pos[i] row or -1, rows[r] token, *rn total rows
+constexpr int M5N_LOT_TOKENS = 128, M5N_NLOT_MAX = 64;
+void m5n_lot_plan(const int* ids, const int* slot, int T, int LA, int nl, int* lcnt, int* gb, int* lng, int* lgs, int* loff, int* rn,
+                  int* pos, int* rows, cudaStream_t st);
+// yg[t] (= if first, else +=) the sum over the token's experts k with rows in lo .. lo + LA of wts[t][k] yd[pos[t][k] - lo]
+// (in k order, as m5n_moe_gather's; nothing past the rows *rn but the first lot)
+void m5n_lot_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, int lo, int LA, const int* rn, bool first,
+                    cudaStream_t st);
+// a stream batch's rows added to yg: nu tokens tok, token u's (assignment, row) pairs ent[start[u] .. start[u + 1]] in its
+// experts' order (as m5n_moe_gather's sum, then added)
+void m5n_moe_scatter(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* yg, int nu,
+                     cudaStream_t st);
 // the routed experts' latent sum r = yg (if yg) + yr (the CPU's, mapped host memory, if *nmiss), RMS-normed: out[t] =
 // RMSNorm(r[t]; w), rows of 768
 void m5n_latent_norm(const float* yg, const float* yr, const int* nmiss, const float* w, float eps, float* out, int T, cudaStream_t st);

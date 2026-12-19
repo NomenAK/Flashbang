@@ -102,11 +102,24 @@ unsigned segs(int T) {
     return T < MSX ? T : MSX;
 }
 
+// FP8 E4M3 without scales (saturates at +-448), matching rt/ops.cu
+__device__ __forceinline__ uint8_t f_e4m3(float f) {
+    const uint32_t s = __float_as_uint(f) >> 24 & 0x80;
+    const float a = fminf(fabsf(f), 448.f);
+    if (a < 0.015625f)
+        return (uint8_t)(s | __float2int_rn(a * 512.f));   // subnormal (8 rounds up to the first normal)
+    uint32_t u = __float_as_uint(a);
+    u += 0x7ffff + (u >> 20 & 1);
+    return (uint8_t)(s | ((u >> 23) - 120) << 3 | (u >> 20 & 7));
+}
+
 __device__ __forceinline__ void stk(void* p, size_t i, int t, float v) {
     if (t == KV_F16)
         ((__half*)p)[i] = __float2half(v);
     else if (t == KV_BF16)
         ((__nv_bfloat16*)p)[i] = __float2bfloat16(v);
+    else if (t == KV_E4M3)
+        ((uint8_t*)p)[i] = f_e4m3(v);
     else
         ((float*)p)[i] = v;
 }
@@ -591,8 +604,20 @@ __device__ __forceinline__ uint32_t h2(__half a, __half b) {
     return *(const uint32_t*)&h;
 }
 
-// 8 elements of a page (offset a multiple of 8): f16 and bf16 as they are, f32 as f16
+// 8 elements of a page (offset a multiple of 8): f16 and bf16 as they are, f32 as f16, e4m3 as f16 / 256 (exact)
 __device__ __forceinline__ uint4 load8(const void* pages, size_t off, int kvt) {
+    if (kvt == KV_E4M3) {
+        const uint2 w = *(const uint2*)((const uint8_t*)pages + off);
+        uint32_t h[4];
+        h[0] = __byte_perm(w.x, 0, 0x4140);
+        h[1] = __byte_perm(w.x, 0, 0x4342);
+        h[2] = __byte_perm(w.y, 0, 0x4140);
+        h[3] = __byte_perm(w.y, 0, 0x4342);
+#pragma unroll
+        for (int c = 0; c < 4; c++)
+            h[c] = (h[c] + (h[c] & 0x00800080u)) << 7;
+        return make_uint4(h[0], h[1], h[2], h[3]);
+    }
     if (kvt != KV_F32)
         return *(const uint4*)((const uint16_t*)pages + off);
     const float4 a = *(const float4*)((const float*)pages + off), b = *(const float4*)((const float*)pages + off + 4);
@@ -698,8 +723,11 @@ __global__ void __launch_bounds__(IQB * 8) k_idx_score(const float* q, const flo
                     mma(vl, ql[k], kv);
                 }
 #pragma unroll
-                for (int e = 0; e < 4; e++)
+                for (int e = 0; e < 4; e++) {
                     v[e] = fmaf(vl[e], 1.f / 2048, v[e]);
+                    if (kvt == KV_E4M3)
+                        v[e] *= 256.f;
+                }
 
                 // the lanes of a row's 4 heads trade terms: this one keeps fragment element h's sum
                 const float tm[4] = { head_term(wa, v[0]), head_term(wa, v[1]), head_term(wb, v[2]), head_term(wb, v[3]) };
@@ -960,6 +988,8 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const void* pages,
 #pragma unroll
             for (int x = 0; x < AD / AW; x++)
                 v += M.s[x][h][lane];
+            if (kvt == KV_E4M3)
+                v *= 256.f;
             float tm = lane < nt ? v : -1e30f;
             for (int o = 16; o; o >>= 1)
                 tm = fmaxf(tm, __shfl_xor_sync(0xffffffffu, tm, o));
@@ -1009,10 +1039,11 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const void* pages,
         pp[AD + 1] = lane ? l[1] : l[0];
     }
 
+    const float ks = kvt == KV_E4M3 ? 256.f : 1.f;
 #pragma unroll
     for (int x = 0; x < 2; x++) {
         const int h = r + 8 * x;
-        const float f = ns == 1 ? M.f[h] : 1.f;
+        const float f = (ns == 1 ? M.f[h] : 1.f) * ks;
         float* o = ns == 1 ? out + ((size_t)t * AH + h) * AD : part + (((size_t)t * AH + h) * ns + blockIdx.z) * (AD + 2);
 #pragma unroll
         for (int n = 0; n < AW / 8; n++) {
@@ -1204,9 +1235,9 @@ __global__ void k_relu2(const float* x, float* h, size_t n, float c) {
 }
 
 __global__ void __launch_bounds__(256) k_relu2_quant(const float* __restrict__ x, int8_t* __restrict__ aq, float* __restrict__ as, size_t n,
-                                                     float c) {
+                                                     float c, const int* rn, int r0, int cols) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
-    if (i >= n)
+    if (i >= n || (rn && i >= (size_t)max(*rn - r0, 0) * cols))
         return;
 
     const float xi = x[i];
@@ -1232,6 +1263,126 @@ __global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, 
     }
 
     yg[i] = s;
+}
+
+__global__ void __launch_bounds__(256)
+    k_moe_scatter(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* yg) {
+    const int u = blockIdx.x, e0 = start[u], e1 = start[u + 1];
+    float* y = yg + (size_t)tok[u] * DL;
+    for (int d = threadIdx.x; d < DL; d += blockDim.x) {
+        float s = 0;
+        for (int e = e0; e < e1; e++)
+            s += wts[ent[2 * e]] * yd[(size_t)ent[2 * e + 1] * DL + d];
+        y[d] += s;
+    }
+}
+
+// m5n_lot_plan's: a chunk's assignments to resident experts counted by expert (a block a chunk)
+__global__ void __launch_bounds__(NE) k_lot_count(const int* ids, const int* slot, int n, int* lcnt) {
+    __shared__ int h[NE];
+    h[threadIdx.x] = 0;
+    __syncthreads();
+    const int a0 = blockIdx.x * M5N_LOT_TOKENS * MK, a1 = min(n, a0 + M5N_LOT_TOKENS * MK);
+    for (int i = a0 + threadIdx.x; i < a1; i += NE) {
+        const int x = ids[i];
+        if (slot[x] >= 0)
+            atomicAdd(&h[x], 1);
+    }
+
+    __syncthreads();
+    lcnt[(size_t)blockIdx.x * NE + threadIdx.x] = h[threadIdx.x];
+}
+
+// the experts' rows (lcnt becomes each chunk's first row in its expert), their first rows gb on the axis, the lots' groups
+__global__ void __launch_bounds__(NE)
+    k_lot_plan(const int* slot, int nch, int LA, int nl, int* lcnt, int* gb, int* lng, int* lgs, int* loff, int* rn) {
+    __shared__ int sc[NE], first[M5N_NLOT_MAX];
+    const int e = threadIdx.x;
+    int cnt = 0;
+    for (int c = 0; c < nch; c++) {
+        int* p = lcnt + (size_t)c * NE + e;
+        const int v = *p;
+        *p = cnt;
+        cnt += v;
+    }
+
+    sc[e] = cnt * 1024 + (cnt > 0);   // inclusive scan of (rows, experts with rows) packed
+    __syncthreads();
+    for (int o = 1; o < NE; o <<= 1) {
+        const int v = e >= o ? sc[e - o] : 0;
+        __syncthreads();
+        sc[e] += v;
+        __syncthreads();
+    }
+
+    const int x = sc[e] - cnt * 1024 - (cnt > 0), g0 = x >> 10, rk = x & 1023, g1 = g0 + cnt, tot = sc[NE - 1] >> 10;
+    gb[e] = g0;
+    if (!e)
+        *rn = tot;
+    if (cnt)
+        for (int k = g0 / LA; k <= (g1 - 1) / LA; k++)
+            if (k * LA >= g0)   // the expert holding the lot's first row
+                first[k] = rk;
+    __syncthreads();
+    if (cnt)
+        for (int k = g0 / LA; k <= (g1 - 1) / LA; k++) {
+            const int b = k * LA, end = min(b + LA, tot), gi = rk - first[k];
+            lgs[(size_t)k * NE + gi] = slot[e];
+            loff[(size_t)k * (NE + 1) + gi] = max(g0, b) - b;
+            if (g1 >= end) {   // the lot's last expert
+                lng[k] = gi + 1;
+                loff[(size_t)k * (NE + 1) + gi + 1] = end - b;
+            }
+        }
+    for (int k = (tot + LA - 1) / LA + e; k < nl; k += NE)   // the lots past the rows: empty
+        lng[k] = 0;
+}
+
+// each chunk's assignments placed on the axis in token order (a warp a chunk, as k_moe_plan's)
+__global__ void __launch_bounds__(32)
+    k_lot_place(const int* ids, const int* slot, int n, const int* lcnt, const int* gb, int* pos, int* rows) {
+    __shared__ int base[NE];
+    const int lane = threadIdx.x, a0 = blockIdx.x * M5N_LOT_TOKENS * MK, a1 = min(n, a0 + M5N_LOT_TOKENS * MK);
+    for (int e = lane; e < NE; e += 32)
+        base[e] = gb[e] + lcnt[(size_t)blockIdx.x * NE + e];
+    __syncwarp();
+    for (int c = a0; c < a1; c += 32) {
+        const int i = c + lane, x = i < a1 && slot[ids[i]] >= 0 ? ids[i] : -1;
+        const unsigned peers = __match_any_sync(0xffffffffu, x < 0 ? NE + lane : x);
+        const int p = x < 0 ? -1 : base[x] + __popc(peers & ((1u << lane) - 1));
+        __syncwarp();
+        if (x >= 0 && (peers >> lane) == 1)   // the expert's last lane
+            base[x] += __popc(peers);
+        __syncwarp();
+        if (i < a1) {
+            pos[i] = p;
+            if (p >= 0)
+                rows[p] = i / MK;
+        }
+    }
+}
+
+__global__ void k_lot_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, int lo, int LA, const int* rn,
+                             bool first) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= (size_t)T * DL || (!first && lo >= *rn))
+        return;
+
+    const int t = (int)(i / DL), d = (int)(i % DL);
+    float s = 0;
+    bool hit = false;
+    for (int k = 0; k < MK; k++) {
+        const int p = pos[t * MK + k] - lo;
+        if (p >= 0 && p < LA) {
+            s += wts[t * MK + k] * yd[(size_t)p * DL + d];
+            hit = true;
+        }
+    }
+
+    if (first)
+        yg[i] = s;
+    else if (hit)   // (a token with no rows in the lot: yg as it is)
+        yg[i] += s;
 }
 
 __global__ void k_latent_norm(const float* yg, const float* yr, const int* nmiss, const float* w, float eps, float* out) {
@@ -1412,13 +1563,31 @@ void m5n_relu2(const float* x, float* h, size_t n, float c, cudaStream_t st) {
     cu_launch(k_relu2, blocks(n, 256), 256, 0, st, x, h, n, c);
 }
 
-void m5n_relu2_quant(const float* x, int8_t* aq, float* as, size_t n, float c, cudaStream_t st) {
+void m5n_relu2_quant(const float* x, int8_t* aq, float* as, size_t n, float c, cudaStream_t st, const int* rn, int r0, int cols) {
     if (n)
-        cu_launch(k_relu2_quant, blocks(n, 256), 256, 0, st, x, aq, as, n, c);
+        cu_launch(k_relu2_quant, blocks(n, 256), 256, 0, st, x, aq, as, n, c, rn, r0, cols);
 }
 
 void m5n_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st) {
     cu_launch(k_moe_gather, blocks((size_t)T * DL, 256), 256, 0, st, yd, pos, wts, yg, T);
+}
+
+void m5n_lot_plan(const int* ids, const int* slot, int T, int LA, int nl, int* lcnt, int* gb, int* lng, int* lgs, int* loff, int* rn,
+                  int* pos, int* rows, cudaStream_t st) {
+    const int nch = (int)blocks(T, M5N_LOT_TOKENS);
+    cu_launch(k_lot_count, nch, NE, 0, st, ids, slot, T * MK, lcnt);
+    cu_launch(k_lot_plan, 1, NE, 0, st, slot, nch, LA, nl, lcnt, gb, lng, lgs, loff, rn);
+    cu_launch(k_lot_place, nch, 32, 0, st, ids, slot, T * MK, lcnt, gb, pos, rows);
+}
+
+void m5n_lot_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, int lo, int LA, const int* rn, bool first,
+                    cudaStream_t st) {
+    cu_launch(k_lot_gather, blocks((size_t)T * DL, 256), 256, 0, st, yd, pos, wts, yg, T, lo, LA, rn, first);
+}
+
+void m5n_moe_scatter(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* yg, int nu,
+                     cudaStream_t st) {
+    cu_launch(k_moe_scatter, nu, 256, 0, st, yd, tok, start, ent, wts, yg);
 }
 
 void m5n_latent_norm(const float* yg, const float* yr, const int* nmiss, const float* w, float eps, float* out, int T, cudaStream_t st) {

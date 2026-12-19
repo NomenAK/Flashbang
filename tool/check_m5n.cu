@@ -91,20 +91,43 @@ double sig(double x) {
     return 1 / (1 + exp(-x));
 }
 
-// element formats (0 / KV_F32 f32, 1 / KV_F16 f16, 2 / KV_BF16 bf16) on the host
+// element formats (0 / KV_F32 f32, 1 / KV_F16 f16, 2 / KV_BF16 bf16, 3 / KV_E4M3 e4m3) on the host
+uint8_t h_f_e4m3(float f) {
+    uint32_t fb;
+    memcpy(&fb, &f, 4);
+    const uint32_t s = fb >> 24 & 0x80;
+    const float a = std::min(fabsf(f), 448.f);
+    if (a < 0.015625f)
+        return (uint8_t)(s | (uint32_t)std::lrint((double)a * 512.0));
+    uint32_t u;
+    memcpy(&u, &a, 4);
+    u += 0x7ffff + (u >> 20 & 1);
+    return (uint8_t)(s | ((u >> 23) - 120) << 3 | (u >> 20 & 7));
+}
+// same E4M3 decode as src/simd.h's e4m3() (standalone nvcc check does not include src/simd.h)
+float h_e4m3_f(uint32_t b) {
+    const int e = (int)(b >> 3 & 15), m = (int)(b & 7);
+    const float v = e ? ldexpf((float)(8 + m), e - 10) : ldexpf((float)m, -9);
+    return b & 0x80 ? -v : v;
+}
 int fbytes(int f) {
-    return f ? 2 : 4;
+    return f == KV_F32 ? 4 : f == KV_E4M3 ? 1 : 2;
 }
 void fput(void* p, size_t i, int f, float v) {
-    if (f == 1)
+    if (f == KV_F16)
         ((__half*)p)[i] = __float2half(v);
-    else if (f == 2)
+    else if (f == KV_BF16)
         ((__nv_bfloat16*)p)[i] = __float2bfloat16(v);
+    else if (f == KV_E4M3)
+        ((uint8_t*)p)[i] = h_f_e4m3(v);
     else
         ((float*)p)[i] = v;
 }
 float fget(const void* p, size_t i, int f) {
-    return f == 1 ? __half2float(((const __half*)p)[i]) : f == 2 ? __bfloat162float(((const __nv_bfloat16*)p)[i]) : ((const float*)p)[i];
+    return f == KV_F16    ? __half2float(((const __half*)p)[i])
+           : f == KV_BF16 ? __bfloat162float(((const __nv_bfloat16*)p)[i])
+           : f == KV_E4M3 ? h_e4m3_f(((const uint8_t*)p)[i])
+                          : ((const float*)p)[i];
 }
 float fround(float v, int f) {
     char b[4];
@@ -430,7 +453,7 @@ void attention() {
     float *dsc = alloc<float>((size_t)QC * cap), *dsc1 = alloc<float>(cap), *dpart = alloc<float>(M5N_PART);
     int* dsel = alloc<int>(TM * NSEL);
 
-    for (int kvt : { KV_F16, KV_BF16, KV_F32 }) {
+    for (int kvt : { KV_F16, KV_BF16, KV_F32, KV_E4M3 }) {
         void* pages = alloc<uint8_t>(pool * kv_bytes(kvt));
         CK(cudaMemset(pages, 0xff, pool * kv_bytes(kvt)));
 

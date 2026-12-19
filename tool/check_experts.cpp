@@ -106,5 +106,20 @@ int main() {
     cache.fetch(0, preloaded[0], got.data());
     assert(got == *payload(cold) && cache.full_hits == 1 && cache.dram[0]->at.empty());
     assert(cache.duplicate_bytes() == 4 * layer.bytes);
+
+    // max_spares (expert_spares) controls spare slots reserved per layer by fill()
+    for (int sp : { 0, 2, 8 }) {
+        ExpertCache c2;
+        for (int i = 0; i < ExpertCache::NL * ExpertCache::NE; i++)
+            c2.cnt[i] = 0;
+        c2.seed();
+        c2.L[0].bytes = 4096;
+        c2.L[1].bytes = 4096;
+        c2.max_spares = sp;
+        c2.fill(vector<int>(ExpertCache::NL, 0), { (size_t)20 * 4096 }, true);
+        assert((int)c2.L[0].spares.size() == sp && (int)c2.L[1].spares.size() == sp);
+        assert(c2.resident() == 20 - 2 * sp);
+        assert(c2.bytes_on(0) == (size_t)20 * 4096);
+    }
     puts("expert exchanges, full preload and concurrent gate admission: OK");
 }
