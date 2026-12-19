@@ -167,6 +167,88 @@ impl Marks {
     }
 }
 
+// Muse Glimmer's turn, ATEM messages (its chat template; llama.cpp's common/parsers/muse-glimmer.cpp):
+// <|start|>assistant to=RECIPIENT<|message|>TEXT<|eom|>, the first one's <|start|>assistant the prompt's, and the last
+// one's end <|eot|> (a stop token: the turn's end). to=self is reasoning; to=user, to=commentary or none content, each
+// kind's messages joined by a blank line; a message to a tool goes on to ToolText as content: <|message|>, its text,
+// then <|eom|> if it ended. Text that cannot be a header (another start, a newline) is content.
+const GL_START: &str = "<|start|>";
+const GL_MESSAGE: &str = "<|message|>";
+const GL_EOM: &str = "<|eom|>";
+pub const GLIMMER_SELF: &str = " to=self<|message|>"; // the header that opens its reasoning
+
+#[derive(Default)]
+pub struct Recipients {
+    tail: String,
+    open: &'static str, // the open message's: "self", "user" (content) or "tool"; "" between messages
+    said: [bool; 2],    // some reasoning, some content
+    gap: bool,          // the open message's kind has text from an earlier one
+}
+impl Recipients {
+    pub fn route(&mut self, text: &str, final_piece: bool) -> (String, String) {
+        self.tail.push_str(text);
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        loop {
+            if self.open.is_empty() {
+                // a header, held up to its <|message|>
+                let at = self.tail.find(GL_MESSAGE);
+                let head = self.tail[..at.unwrap_or(self.tail.len())].trim_start();
+                if head.contains('\n') || ![GL_START, "to="].iter().any(|h| head.starts_with(h) || h.starts_with(head)) {
+                    self.open = "user";
+                    continue;
+                }
+                let Some(at) = at else {
+                    if final_piece {
+                        self.tail.clear(); // a header the output limit cut
+                    }
+                    break;
+                };
+                let head = self.tail[..at].trim();
+                let head = head.strip_prefix(GL_START).unwrap_or(head).trim_start();
+                let head = head.strip_prefix("assistant").unwrap_or(head).trim_start();
+                self.open = match head.strip_prefix("to=").unwrap_or(head).trim() {
+                    "self" => "self",
+                    "user" | "commentary" | "" => "user",
+                    _ => "tool",
+                };
+                self.gap = self.open != "tool" && self.said[usize::from(self.open == "user")];
+                if self.open == "tool" {
+                    content.push_str(GL_MESSAGE);
+                }
+                self.tail.drain(..at + GL_MESSAGE.len());
+                continue;
+            }
+            // the message's text, to its <|eom|> (or a <|start|>: one that never ended)
+            let end = [GL_EOM, GL_START].iter().filter_map(|t| self.tail.find(t)).min();
+            let hold = if final_piece { 0 } else { [GL_EOM, GL_START].map(|t| suffix_overlap(&self.tail, t)).into_iter().max().unwrap() };
+            let cut = end.unwrap_or(self.tail.len() - hold);
+            let text = &self.tail[..cut];
+            if self.open == "tool" {
+                content.push_str(text);
+            } else if !text.is_empty() {
+                let kind = usize::from(self.open == "user");
+                let out = if kind == 0 { &mut reasoning } else { &mut content };
+                if std::mem::take(&mut self.gap) {
+                    out.push_str("\n\n");
+                }
+                out.push_str(text);
+                self.said[kind] = true;
+            }
+            let Some(end) = end else {
+                self.tail.drain(..cut);
+                break;
+            };
+            let ended = self.tail[end..].starts_with(GL_EOM);
+            if self.open == "tool" && ended {
+                content.push_str(GL_EOM);
+            }
+            self.tail.drain(..end + if ended { GL_EOM.len() } else { 0 });
+            self.open = "";
+        }
+        (reasoning, content)
+    }
+}
+
 pub struct Detokenizer {
     tokens: Arc<Tokens>,
     pending: Vec<u32>,
@@ -176,12 +258,14 @@ pub struct Detokenizer {
     pub reasoning: String,
     blocks: Option<Blocks>, // Inkling's, rather than <think>
     marks: Option<Marks>,   // Mistral's chat: its control tokens decoded as MISTRAL_MARKS
+    recipients: Option<Recipients>, // Glimmer's
 }
 impl Detokenizer {
     pub fn new(tokens: Arc<Tokens>, thinking: bool) -> Self {
         Self {
             blocks: (tokens.kind == Kind::Inkling).then(Blocks::default),
             marks: (tokens.kind == Kind::Mistral).then(Marks::default),
+            recipients: (tokens.kind == Kind::Glimmer).then(Recipients::default),
             tokens,
             thinking,
             pending: Vec::new(),
@@ -219,6 +303,10 @@ impl Detokenizer {
         } else if let Some(marks) = &mut self.marks {
             let routed = marks.route(text);
             self.thinking = marks.thinking;
+            routed
+        } else if let Some(recipients) = &mut self.recipients {
+            let routed = recipients.route(text, final_piece);
+            self.thinking = recipients.open == "self";
             routed
         } else if self.thinking {
             self.tail.push_str(text);
@@ -262,7 +350,8 @@ pub struct ToolText {
     pub content: String,
     pub calls: Vec<Value>,
     // DeepSeek's DSML: a <｜DSML｜ calls> block of invokes, each call's arguments streamed as they come;
-    // Inkling's JSON blocks (Blocks::route); Mistral's [TOOL_CALLS] calls (in_block: in one)
+    // Inkling's JSON blocks (Blocks::route); Mistral's [TOOL_CALLS] calls (in_block: in one); Glimmer's messages to a
+    // tool (Recipients::route; in_block: in one)
     kind: Kind,
     in_block: bool,
 }
@@ -332,6 +421,60 @@ fn glm_call(body: &str) -> Option<(&str, Vec<(&str, &str)>)> {
         rest = &value[end + GLM_VALUE_END.len()..];
     }
     Some((name, args))
+}
+
+// Glimmer's calls (its chat template's render_atem): <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter
+// name="KEY">VALUE</atem:parameter>\n...</atem:invoke>\n</atem:function_calls>, a string value as it is, others as JSON
+// (as GLM's)
+const ATEM_CALLS: &str = "<atem:function_calls>";
+const ATEM_CALLS_END: &str = "</atem:function_calls>";
+const ATEM_INVOKE: &str = "<atem:invoke name=\"";
+const ATEM_INVOKE_END: &str = "</atem:invoke>";
+const ATEM_PARAM: &str = "<atem:parameter name=\"";
+const ATEM_PARAM_END: &str = "</atem:parameter>";
+
+// a parameter at the start of text: its name, its value and the text after it (a value ends at the </atem:parameter>
+// that the next parameter or the invoke's end follows); not ended yet, its value so far (short of a possible end tag)
+// and None
+fn atem_param(text: &str) -> Option<(&str, &str, Option<&str>)> {
+    let (key, value) = text.trim_start().strip_prefix(ATEM_PARAM)?.split_once("\">")?;
+    for (at, _) in value.match_indices(ATEM_PARAM_END) {
+        let after = &value[at + ATEM_PARAM_END.len()..];
+        let next = after.trim_start();
+        if [ATEM_PARAM, ATEM_INVOKE_END].iter().any(|t| next.starts_with(t)) {
+            return Some((key, &value[..at], Some(after)));
+        }
+        if [ATEM_PARAM, ATEM_INVOKE_END].iter().any(|t| t.starts_with(next)) {
+            return Some((key, &value[..at], None));
+        }
+    }
+    Some((key, &value[..value.len() - suffix_overlap(value, ATEM_PARAM_END)], None))
+}
+
+// an invoke from after `name="`: its name, its parameters (keys and values as written) and where its end tag ends;
+// None while it may still come, an error once the text can no longer be one
+fn atem_invoke(body: &str) -> Result<Option<(&str, Vec<(&str, &str)>, usize)>> {
+    let Some((name, mut rest)) = body.split_once("\">") else {
+        return Ok(None);
+    };
+    let mut params = Vec::new();
+    loop {
+        let text = rest.trim_start();
+        if let Some(after) = text.strip_prefix(ATEM_INVOKE_END) {
+            return Ok(Some((name, params, body.len() - after.len())));
+        }
+        match atem_param(text) {
+            Some((key, value, Some(next))) => {
+                params.push((key, value));
+                rest = next;
+            }
+            Some((_, _, None)) => return Ok(None),
+            None if text.starts_with(ATEM_PARAM) || [ATEM_PARAM, ATEM_INVOKE_END].iter().any(|t| t.starts_with(text)) => {
+                return Ok(None);
+            }
+            None => return Err(ApiError::model("Model emitted an invalid tool call")),
+        }
+    }
 }
 
 // where an invoke's end tag starts and ends, from after `name="`: past its parameters, so a value may hold the tags;
@@ -613,6 +756,116 @@ impl ToolText {
         Ok((content, calls))
     }
 
+    // Glimmer's calls: a message to a tool (Recipients::route), <|message|> then its <atem:function_calls> block, to its
+    // <|eom|> or the turn's end; each invoke's arguments streamed as they come. Its header is special tokens, so it is a
+    // call with or without tools
+    fn push_glimmer(&mut self, final_piece: bool) -> Result<(String, Vec<Value>)> {
+        let mut content = String::new();
+        let mut calls = Vec::new();
+        let invalid = || ApiError::model("Model emitted an invalid tool call");
+        loop {
+            if !self.in_block {
+                let Some(start) = self.pending.find(GL_MESSAGE) else {
+                    let hold = if final_piece { 0 } else { suffix_overlap(&self.pending, GL_MESSAGE) };
+                    let tail = self.pending.split_off(self.pending.len() - hold);
+                    content.push_str(&std::mem::replace(&mut self.pending, tail));
+                    break;
+                };
+                content.push_str(&self.pending[..start]);
+                self.pending.drain(..start + GL_MESSAGE.len());
+                self.in_block = true;
+            }
+            let body = self.pending.trim_start();
+            if let Some(rest) = body.strip_prefix(GL_EOM) {
+                self.pending = rest.to_owned();
+                self.in_block = false;
+                continue;
+            }
+            if let Some(rest) = [ATEM_CALLS, ATEM_CALLS_END].iter().find_map(|t| body.strip_prefix(t)) {
+                self.pending = rest.to_owned();
+                continue;
+            }
+            if let Some(inner) = body.strip_prefix(ATEM_INVOKE) {
+                let Some((name, params, end)) = atem_invoke(inner)? else {
+                    if final_piece {
+                        return Err(ApiError::model("Model emitted an incomplete tool call"));
+                    }
+                    // an unknown tool is not streamed: it fails once complete
+                    if let Some((name, args)) = self
+                        .preview_atem(inner)
+                        .filter(|(name, _)| self.tools.iter().any(|t| t["function"]["name"] == *name))
+                    {
+                        calls.extend(self.emit(&name, &args)?);
+                    }
+                    break;
+                };
+                let schema = self
+                    .tools
+                    .iter()
+                    .find(|t| t["function"]["name"] == name)
+                    .map(|t| &t["function"]["parameters"]["properties"]);
+                let mut args = Map::new();
+                for (key, raw) in params {
+                    let value = parameter_value(schema.map(|s| &s[key]).unwrap_or(&Value::Null), raw)
+                        .map_err(|_| ApiError::model(format!("Invalid JSON for tool parameter {key}")))?;
+                    if args.insert(key.into(), value).is_some() {
+                        return Err(ApiError::model(format!("Duplicate tool parameter {key}")));
+                    }
+                }
+                let (name, rest) = (name.to_owned(), inner[end..].to_owned());
+                calls.extend(self.emit(&name, &Value::Object(args).to_string())?);
+                self.calls.push(self.active.take().unwrap());
+                self.pending = rest;
+                continue;
+            }
+            // not a tag yet: wait for one, unless the text can no longer become one
+            let undecided = [GL_EOM, ATEM_CALLS, ATEM_CALLS_END, ATEM_INVOKE].iter().any(|t| t.starts_with(body));
+            if !undecided || (final_piece && !body.is_empty()) {
+                return Err(invalid());
+            }
+            break;
+        }
+        self.content.push_str(&content);
+        Ok((content, calls))
+    }
+
+    // an unfinished invoke's call so far, a prefix of push_glimmer's: its finished parameters, then an open string one
+    // up to a possible end tag
+    fn preview_atem(&self, body: &str) -> Option<(String, String)> {
+        let (name, mut rest) = body.split_once("\">")?;
+        let schema = self
+            .tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .map(|t| &t["function"]["parameters"]["properties"]);
+        let mut args = "{".to_owned();
+        let mut count = 0;
+        while let Some((key, raw, next)) = atem_param(rest) {
+            let spec = schema.map(|s| &s[key]).unwrap_or(&Value::Null);
+            let value = match next {
+                Some(_) => parameter_value(spec, raw).ok()?.to_string(),
+                None if string_parameter(spec) => {
+                    let mut value = json!(raw).to_string();
+                    value.pop();
+                    value
+                }
+                None => break,
+            };
+            if count > 0 {
+                args.push(',');
+            }
+            args.push_str(&json!(key).to_string());
+            args.push(':');
+            args.push_str(&value);
+            count += 1;
+            let Some(next) = next else {
+                break;
+            };
+            rest = next;
+        }
+        Some((name.to_owned(), args))
+    }
+
     fn parse(&self, body: &str) -> Result<Value> {
         let invalid = || ApiError::model("Model emitted an invalid tool call");
         let (name, args) = if self.kind == Kind::Glm {
@@ -702,6 +955,7 @@ impl ToolText {
             Kind::DeepSeek => return self.push_dsml(final_piece),
             Kind::Inkling => return self.push_inkling(final_piece),
             Kind::Mistral => return self.push_mistral(final_piece),
+            Kind::Glimmer => return self.push_glimmer(final_piece),
             Kind::Qwen | Kind::Qwen4 | Kind::Glm => {}
         }
         let mut content = String::new();

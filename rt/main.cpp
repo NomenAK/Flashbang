@@ -37,6 +37,7 @@
 #include "dsf_vision.h"
 #include "glm_vision.h"
 #include "m5n_vision.h"
+#include "glimmer_vision.h"
 #include "config.h"
 #include "gpus.h"
 #include "net.h"
@@ -66,7 +67,7 @@ template <class S> struct QfnArchT {
     using Model = qfn::ModelT<S>;
     using Pipe = qfn::PipeT<S>;
     using XC = typename Model::ExpertCache;
-    using Vision = vis::Encoder;
+    using Vision = vis::QwenOrGlimmer;
     static constexpr bool qfn = true, dsf = false, ink = false, glm = false, m5n = false;
     static constexpr const char* kind = "qfn";
     static constexpr int NL = S::NL, NE = S::NE, TOPK = S::TOPK, NV = S::NV, D = S::D, DONE = NL + 1;
@@ -737,6 +738,9 @@ static const ModelInfo* identify(const fbr::Model& m) {
     if (m.hp.count("glm5-next.block_count"))   // (its first layers' FFN is dense)
         return find_model(Arch::GLM, width, (int)m.hpi("glm5-next.block_count"));
 
+    if (m.hp.count("muse-glimmer.block_count"))   // the dense code's Muse Glimmer variant
+        return find_model(Arch::DENSE, width, (int)m.hpi("muse-glimmer.block_count"));
+
     if (m.find("blk.0.ffn_down.weight")) {
         const int layers =
             (int)(m.hpi("qwen35.block_count") - (m.hp.count("qwen35.nextn_predict_layers") ? m.hpi("qwen35.nextn_predict_layers") : 0));
@@ -1391,7 +1395,7 @@ int main(int argc, char** argv) {
     using A = decltype(arch);
     const bool dense = info->arch == Arch::DENSE;
     const bool dream35 = info == &qwen4_35b && dreamer && cfg.b("dream");   // Residual view paints the 35B from the drafter's taps
-    const bool want_df = cfg.b("dflash") || (cfg.s("dflash") == "auto" && (info == &qwen38_flash_next || A::glm || dream35));
+    const bool want_df = cfg.b("dflash") || (cfg.s("dflash") == "auto" && (info == &qwen38_flash_next || info == &muse_glimmer15 || A::glm || dream35));
     // longer prompt steps (their workspaces too): every expert read serves more rows. GLM's and M5N's where the GPUs hold the
     // whole model; QFN's also where experts spill, its CPU legs then reading each one a quarter as often (TUNING.md, Prefill).
     // QFN's keep 64 logit rows, and 256 tokens with a DFlash2 drafter (its rings hold a window and a step)
@@ -1410,8 +1414,13 @@ int main(int argc, char** argv) {
     const int TMAX = A::glm || A::m5n ? step_tokens : qfn::TMAX, LMAX = A::glm || A::m5n ? step_rows : qfn::LMAX;   // tokens, logit rows a step
     // what K_QSA's jobs are, as the UI names them: QFN's QSA mixers, the other models' attention, Inkling's layer visits
     kKindNames[K_QSA] = A::qfn && !dense ? "qsa" : A::ink ? "layer" : "attention";
-    if (dense)
+    if (dense) {
+        dn::mg = tc.model.hp.count("muse-glimmer.block_count");
+        if (dn::mg)
+            dn::WIN = (int)tc.model.hpi("muse-glimmer.attention.sliding_window");
         dn::shape(info->shape);
+    }
+    const int NV = dense ? dn::NV : A::NV;   // a logits row (a dense model's vocabulary may differ from Qwen's)
     printf("model: %s, %d layers of %d\n", info->name, info->shape.layers, info->shape.width);
     if ((dense || !A::qfn) && mode == "kbench") {
         fprintf(stderr, "%s: QFN only\n", mode.c_str());
@@ -1434,8 +1443,9 @@ int main(int argc, char** argv) {
         has_mtp = tc.model.load(mp, false, direct) && tc.model.hp.count("dflash.target_layers");
         printf("DSpark: %s\n", has_mtp ? mp.c_str() : ("no manifest at " + mp + ", drafts off").c_str());
     }
-    // the DFlash2 drafter (dfl::Flash, A3B, D27): its manifest joins the model's (on the last GPU, beside the
-    // head), in place of the MTP layer; its shape must be the one rt/dflash.cu's kernels are for
+    // the DFlash2 drafter (dfl::Flash, A3B, D27, Mg): its manifest joins the model's (on the last GPU, beside the
+    // head), in place of the MTP layer; its shape must be the one rt/dflash.cu's kernels are for (one trained on longer
+    // blocks, as Meta's of 16, runs blocks of dfl::BS)
     bool has_df = false;
     if ((A::qfn || A::glm) && cfg.b("mtp") && want_df && mode != "kbench") {
         const string dp = fbr::model_part(manifest, "dflash");
@@ -1445,8 +1455,9 @@ int main(int argc, char** argv) {
             return (dense ? dn::D : A::D) == S::D && is("dflash2.width", S::D) && is("dflash2.heads", S::NH) && is("dflash2.kv_heads", S::NKV) &&
                    is("dflash2.ffn", S::FF) && (tc.model.hp.count("dflash2.causal") ? tc.model.hpi("dflash2.causal") : 1) == (int)S::CAUSAL;
         };
-        has_df = got && (dense ? fits(dfl::D27{}) : A::glm ? fits(dfl::Glm{}) : fits(dfl::Flash{}) || fits(dfl::A3B{})) && is("dflash2.layers", dfl::NL) &&
-                 is("dflash2.head_dim", dfl::HD) && is("dflash2.block_size", dfl::BS) && is("dflash2.window", dfl::WIN) && is("dflash2.conv_kernel", 2) &&
+        has_df = got && (dense ? (dn::mg ? fits(dfl::Mg{}) : fits(dfl::D27{})) : A::glm ? fits(dfl::Glm{}) : fits(dfl::Flash{}) || fits(dfl::A3B{})) && is("dflash2.layers", dfl::NL) &&
+                 is("dflash2.head_dim", dfl::HD) && tc.model.hp.count("dflash2.block_size") &&
+                 tc.model.hpi("dflash2.block_size") >= dfl::BS && is("dflash2.window", dfl::WIN) && is("dflash2.conv_kernel", 2) &&
                  is("dflash2.conv_group", dfl::CG) && is("dflash2.selector_rank", dfl::RANK) && is("dflash2.selector_top_k", dfl::TOPK) &&
                  is("dflash2.vocab", dense ? dn::NV : A::NV) && tc.model.hp["dflash2.target_layers"].size() == dfl::NT;
         const string out = !has_df ? "dflash." : dense ? "blk." + to_string(dn::NL) + "." : "";
@@ -1460,6 +1471,8 @@ int main(int argc, char** argv) {
         g_mind.ready = A::m5n ? g_mind.K == A::D : A::qfn && (dense ? g_mind.K == dn::D : has_df && g_mind.K == dfl::NT * A::D);
         if (A::m5n)   // its chat template's tokens are its first 1000, whatever the projection says
             g_mind.first = 1000, g_mind.special = A::NV;
+        if (dense && dn::mg)   // its messages' headers, <|start|> .. <|message|>
+            g_mind.head = 200022, g_mind.body = 200023;
         if (!g_mind.ready)
             printf("Residual view: the projection is for another model, or dflash is off: no pictures\n");
     }
@@ -2413,14 +2426,14 @@ int main(int argc, char** argv) {
                     float b;
                     memcpy(&t, p.data() + o, 4);
                     memcpy(&b, p.data() + o + 4, 4);
-                    if (t >= 0 && t < A::NV && std::isfinite(b))
+                    if (t >= 0 && t < NV && std::isfinite(b))
                         r.bias.push_back({ t, b });
                 }
             }
 
             if (p.size() >= o + 16) {   // then a reasoning budget: its tokens, the token that ends reasoning, the close, the
                 const uint32_t* h = (const uint32_t*)(p.data() + o);   // tokens that end inside a character
-                if (p.size() >= o + 16 + ((size_t)h[2] + h[3]) * 4 && h[1] < (uint32_t)A::NV) {
+                if (p.size() >= o + 16 + ((size_t)h[2] + h[3]) * 4 && h[1] < (uint32_t)NV) {
                     r.think = (int)h[0];
                     r.think_end = (int)h[1];
                     r.close.assign(h + 4, h + 4 + h[2]);
@@ -3479,7 +3492,7 @@ int main(int argc, char** argv) {
         deque<unique_ptr<Case>> todo;
         for (const Golden& g : read_goldens(golden)) {
             auto c = make_unique<Case>();
-            c->nv = A::NV;
+            c->nv = NV;
             c->np = g.np;
             c->ng = std::min(g.ng, LMAX);
             c->ids = g.ids;
@@ -3489,7 +3502,7 @@ int main(int argc, char** argv) {
 
         int total = 0, agree = 0;
         auto check = [&](Case& c, const float* lo, int i) {   // golden token i against the argmax of its logits
-            const int am = (int)(std::max_element(lo, lo + A::NV) - lo);
+            const int am = (int)(std::max_element(lo, lo + NV) - lo);
             if (am == c.ids[c.np + i]) {
                 c.a++;
             } else if (c.first < 0) {
@@ -3525,7 +3538,7 @@ int main(int argc, char** argv) {
                         s = d;
                 finish(fl[0].s);
                 for (int i = 0; i < c->ng; i++)
-                    check(*c, logits_of(0) + (size_t)i * A::NV, i);
+                    check(*c, logits_of(0) + (size_t)i * NV, i);
                 report(*c);
                 give_pages(c->pages);
             }
@@ -3577,7 +3590,7 @@ int main(int argc, char** argv) {
                             continue;
 
                         Case* c = static_cast<Case*>(g.sq);
-                        check(*c, logits_of(w) + (size_t)(g.lrow0 + g.nlog - 1) * A::NV, c->gen);
+                        check(*c, logits_of(w) + (size_t)(g.lrow0 + g.nlog - 1) * NV, c->gen);
                         c->next = c->ids[c->np + c->gen];
                         if (++c->gen == c->ng) {
                             report(*c);
@@ -4214,7 +4227,7 @@ int main(int argc, char** argv) {
 
                 auto q = make_unique<qfn::Seq>();
                 q->mix = abliterated;
-                q->nv = A::NV;
+                q->nv = NV;
                 q->id = r.id;
                 q->client = r.client;
                 q->pending = r.tok;

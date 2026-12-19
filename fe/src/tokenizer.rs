@@ -15,7 +15,8 @@ pub struct Tokens {
     // tokens that end inside a character (alone they decode to U+FFFD), ascending: a reasoning budget waits past them
     pub partial: Vec<u32>,
     // its chat format (Qwen's <think> and <tool_call> blocks, Qwen4's compact ones, DeepSeek's DSML tool calls,
-    // Inkling's message blocks, GLM's <arg_key> tool calls, Mistral's special tokens) and image plan
+    // Inkling's message blocks, GLM's <arg_key> tool calls, Mistral's special tokens, Glimmer's ATEM messages) and image
+    // plan
     pub kind: crate::vision::Kind,
 }
 
@@ -89,11 +90,20 @@ impl Tokens {
             crate::vision::Kind::Glm
         } else if template.contains("[MODEL_SETTINGS]") {
             crate::vision::Kind::Mistral
+        } else if template.contains("<atem:function_calls>") {
+            crate::vision::Kind::Glimmer
         } else if env.get_template("chat")?.render(off).is_ok_and(|p| p.ends_with("<think></think>")) {
             crate::vision::Kind::Qwen4
         } else {
             crate::vision::Kind::Qwen
         };
+        // Glimmer's template reads two of Hugging Face's globals: bos_token (it starts the prompt) and strftime_now
+        // (today's date in its system message)
+        if kind == crate::vision::Kind::Glimmer {
+            let bos = generation["bos_token_id"].as_u64().and_then(|id| tokenizer.id_to_token(id as u32));
+            env.add_global("bos_token", bos.context("Missing BOS token")?);
+            env.add_function("strftime_now", |format: String| strftime_now(&format));
+        }
         let vocab = tokenizer.get_vocab_size(true);
         let partial = (0..vocab as u32)
             .filter(|&id| tokenizer.decode(&[id], false).is_ok_and(|t| t.ends_with('\u{fffd}')))
@@ -109,7 +119,7 @@ impl Tokens {
     }
 
     // the prompt opens the model's reasoning: its generation prompt ends "<think>\n" (Qwen) or "<think>" (Qwen4, DeepSeek,
-    // GLM); Mistral's never does (the model opens [THINK] itself)
+    // GLM); Mistral's and Glimmer's never do (the model opens [THINK], or its message to=self, itself)
     pub fn opens_thinking(prompt: &str) -> bool {
         prompt.ends_with("<think>\n") || prompt.ends_with("<think>")
     }
@@ -131,7 +141,8 @@ impl Tokens {
             .token_to_id("<|im_start|>")
             .or_else(|| self.tokenizer.token_to_id("<｜User｜>"))
             .or_else(|| self.tokenizer.token_to_id("<|assistant|>").filter(|_| self.kind == crate::vision::Kind::Glm))
-            .or_else(|| self.tokenizer.token_to_id("[INST]").filter(|_| self.kind == crate::vision::Kind::Mistral));
+            .or_else(|| self.tokenizer.token_to_id("[INST]").filter(|_| self.kind == crate::vision::Kind::Mistral))
+            .or_else(|| self.tokenizer.token_to_id("<|start|>").filter(|_| self.kind == crate::vision::Kind::Glimmer));
         match ids.iter().rposition(|id| Some(*id) == start) {
             Some(n) if n >= 256 => vec![n as u32, ids.len() as u32],
             _ => Vec::new(),
@@ -235,6 +246,38 @@ fn python_json(
         }
         None => format!("{open}{}{close}", pieces.join(item)),
     }
+}
+
+// Hugging Face's strftime_now: the local time, its %Y %m %d %H %M %S %b %a and %% (others as they are)
+pub fn strftime_now(format: &str) -> String {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        #[cfg(windows)]
+        libc::localtime_s(&mut tm, &now);
+        #[cfg(not(windows))]
+        libc::localtime_r(&now, &mut tm);
+    }
+    let (months, days) = ("JanFebMarAprMayJunJulAugSepOctNovDec", "SunMonTueWedThuFriSat");
+    let mut out = String::new();
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        let spec = if c == '%' { chars.next() } else { None };
+        match spec {
+            Some('Y') => out += &(tm.tm_year + 1900).to_string(),
+            Some('m') => out += &format!("{:02}", tm.tm_mon + 1),
+            Some('d') => out += &format!("{:02}", tm.tm_mday),
+            Some('H') => out += &format!("{:02}", tm.tm_hour),
+            Some('M') => out += &format!("{:02}", tm.tm_min),
+            Some('S') => out += &format!("{:02}", tm.tm_sec),
+            Some('b') => out += &months[tm.tm_mon as usize * 3..][..3],
+            Some('a') => out += &days[tm.tm_wday as usize * 3..][..3],
+            Some('%') => out.push('%'),
+            Some(s) => out.extend(['%', s]),
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 // a template without Hugging Face's {% generation %} / {% endgeneration %} tags (they mark the assistant's text for

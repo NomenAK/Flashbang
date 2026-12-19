@@ -197,7 +197,17 @@ def m5n(src):   # a rank-2 basis B and its strength s per block 8 - 35, as publi
     return out
 
 
-READERS = {"qfn": qfn, "35b": q35b, "27b": q27b, "9b": q9b, "glm": glm, "ink": ink, "dsf": dsf, "m5n": m5n}
+def glimmer(src):   # a direction and a strength per writer of blocks 0 - 51, as published: v = g r / |g r| (r the refusal direction,
+    # g the gain of the post norm after the writer), so v out of the output before that norm is r out of what the norm adds
+    ts = safetensors(src["edit"])
+    out = {}
+    for n in ts:
+        if m := re.fullmatch(r"V\.layers\.(\d+)\.(attn|mlp)\.V", n):
+            out[f"blk.{m[1]}.{'ffn' if m[2] == 'mlp' else 'attn'}.edit"] = read(ts[n]) * np.sqrt(read(ts[n[:-1] + "s"]))
+    return out
+
+
+READERS = {"qfn": qfn, "35b": q35b, "27b": q27b, "9b": q9b, "glm": glm, "ink": ink, "dsf": dsf, "m5n": m5n, "glimmer": glimmer}
 
 
 def edits(model, folder):   # the model's edits: tensor -> its directions, [k][D] fp32; read once, then from folder

@@ -44,6 +44,7 @@ The following models are supported. Weights are on Hugging Face, with a range of
 - **DeepSeek V4.1 Flash** (the 1214 release), a 552B mixture-of-experts model. Its experts are streamed read from disk through a cache in DRAM.
 - **GLM 5.3 Flash**, a 320B mixture-of-experts model with 18B active. The experts the GPUs can't hold run on the CPU.
 - **Qwen 3.8 27B** and **Qwen 3.5 9B** are dense models that run on GPU only.
+- **Muse Glimmer 1.5**, Meta's 30B dense model, also runs on GPU only.
 - **Inkling 2 Mini**, a 26B looping mixture-of-experts model, also runs on GPU only.
 - **Mistral 5 Nano**, a 95B mixture-of-experts model with 7B active parameters. The experts the GPUs can't hold run on the CPU.
 

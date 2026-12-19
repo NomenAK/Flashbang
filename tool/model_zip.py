@@ -141,7 +141,34 @@ def m5n_asset(dest, s):   # Mistral 5 Nano's tokenizer.json, from its checkpoint
     return dest
 
 
-def group_gguf(path, source, group):   # a group's GGUF that is built rather than downloaded as it is
+def quantize_gguf(dest, recipe, folders):
+    # a GGUF made by llama.cpp's llama-quantize (FLASHBANG_LLAMA: the folder with it, built from the commit the recipe's
+    # "from" names) out of a pinned BF16 GGUF with a pinned importance matrix, both shared by the model's quants and
+    # looked for in folders (--gguf-dir) first
+    if matches(dest, recipe):
+        return dest
+    s = SOURCES[recipe["from"]]
+    def get(f):
+        if path := find_local(f, folders):
+            return path
+        if "url" not in f:
+            raise ValueError(f"{f['name']} is not published: pass the folder with it as --gguf-dir")
+        return download(f, dest.parent.parent / recipe["from"] / f["name"])
+    bf16, imatrix = get(s["bf16"]), get(s["imatrix"])
+    exe = Path(os.environ["FLASHBANG_LLAMA"]) / ("llama-quantize.exe" if os.name == "nt" else "llama-quantize")
+    partial = dest.with_name(dest.name + ".part")
+    # run beside the matrix and name it alone: the GGUF records the path it was given (quantize.imatrix.file)
+    subprocess.run([str(exe), "--imatrix", imatrix.name, *recipe["args"], str(bf16.resolve()), str(partial.resolve()), recipe["type"]],
+                   cwd=imatrix.parent, check=True)
+    if not matches(partial, recipe):
+        raise ValueError("quantized GGUF differs from the known-good one")
+    partial.replace(dest)
+    return dest
+
+
+def group_gguf(path, source, group, folders=()):   # a group's GGUF that is built rather than downloaded as it is
+    if source.get("convert") == "quantize":
+        return quantize_gguf(path, source, folders)
     return m5n_gguf(path, source) if "convert" in source else mtp_gguf(path, source) if group == "mtp" else dflash_gguf(path, source)
 
 
@@ -167,7 +194,7 @@ def add_group(z, paths, group, hashes, prefix="", borrowed=(), hp={}):
     # (flashbang.mtp_depth: the MTP drafts a step its layer is good for)
     lines = ["root .", *(f"hp {k} {v}" for k, v in hp.items())]
     names = set()
-    template = None
+    template = arch = None
     for index, path in enumerate(paths):
         source, tensors, stamp = inspect(path)
         meta = source["metadata"]
@@ -175,6 +202,7 @@ def add_group(z, paths, group, hashes, prefix="", borrowed=(), hp={}):
             raise ValueError("incomplete GGUF shard set")
         if index == 0:
             template = meta.get("tokenizer.chat_template", {}).get("value")
+            arch = meta.get("general.architecture", {}).get("value")
             for k, m in meta.items():
                 v = m.get("value")
                 vals = v if isinstance(v, list) else [v]
@@ -195,7 +223,7 @@ def add_group(z, paths, group, hashes, prefix="", borrowed=(), hp={}):
         if stamp != (path.stat().st_size, path.stat().st_mtime_ns):
             raise ValueError(f"GGUF changed while packing: {path}")
     dense = any(n.endswith(".ffn_down.weight") for n in names) and not any(n.endswith("_exps.weight") for n in names)   # (GLM's first layers: dense)
-    if group == "text" and dense and not any("nextn.eh_proj.weight" in n for n in names):
+    if group == "text" and dense and arch != "muse-glimmer" and not any("nextn.eh_proj.weight" in n for n in names):   # (Glimmer drafts with DFlash2)
         raise ValueError("dense GGUF is missing its MTP layer")
     manifest = "manifest.txt" if group in MAIN else group + ".manifest.txt"
     z.writestr(manifest, "\n".join(lines) + "\n")
@@ -241,6 +269,9 @@ def provenance(recipe):
         p["qfn_mtp"] = SOURCES["qfn_mtp"]
     if recipe["model"] == "m5n":   # its GGUFs are converted from this checkpoint
         p["m5n_checkpoint"] = SOURCES["m5n_checkpoint"]
+    for s in recipe.get("text", []):
+        if "from" in s:   # a quantization's BF16 GGUF and importance matrix
+            p[s["from"]] = SOURCES[s["from"]]
     if "dflash" in recipe:
         p["dflash"] = SOURCES[recipe["dflash"]["source"]]
     if recipe["model"] in SOURCES["abliterations"]:
@@ -254,7 +285,8 @@ def update_group(key, args, group):
     recipe = SOURCES["models"][key]
     out = args.out / (recipe["name"] + ".flashbang.zip")
     if group != "abliterated":
-        gguf = find_local(recipe[group], args.gguf_dir) or group_gguf(args.out / ".downloads" / key / recipe[group]["name"], recipe[group], group)
+        gguf = find_local(recipe[group], args.gguf_dir) or group_gguf(args.out / ".downloads" / key / recipe[group]["name"], recipe[group], group,
+                                                                      args.gguf_dir)
     with zipfile.ZipFile(out) as z:
         infos = z.infolist()
         hashes = {k: v for k, v in json.loads(z.read("sha256sums.json")).items() if not k.startswith(group + "/")}
@@ -392,7 +424,7 @@ def build(key, args):
         for source, path in zip(sources, local):
             if path is None:
                 dest = work / source["name"]
-                path = group_gguf(dest, source, group) if built or "convert" in source else download(source, dest)
+                path = group_gguf(dest, source, group, args.gguf_dir) if built or "convert" in source else download(source, dest)
             groups[group].append(path)
             if "replaces" in source:
                 borrowed.add(path)

@@ -10,7 +10,6 @@
 
 // The shaped ops (ops.h) take their model's shape struct S; the rest are the same for every QFN-architecture model.
 constexpr int GK = 16, GD = 128;   // GDN k heads, head size
-constexpr int AD = 256;            // attention head size
 
 __device__ __forceinline__ float sigm(float x) {
     return 1.f / (1.f + __expf(-x));
@@ -1576,6 +1575,34 @@ void op_rope(float* x, int rows, int ld, int heads, int rd, float base, const Me
     cu_launch(k_rope, rows, 32, 0, st, x, ld, heads, rd, base, m);
 }
 
+__global__ void k_rope_pairs(float* x, int ld, int heads, int rd, float base, const Meta* m) {
+    float* r = x + (size_t)blockIdx.x * ld;
+    const int i = threadIdx.x;
+    if (i >= rd / 2)
+        return;
+
+    const float th = (float)m->pos[blockIdx.x / heads] * powf(base, -2.f * i / rd);
+    float s, c;
+    sincosf(th, &s, &c);
+    const float x0 = r[2 * i], x1 = r[2 * i + 1];
+    r[2 * i] = x0 * c - x1 * s;
+    r[2 * i + 1] = x1 * c + x0 * s;
+}
+
+void op_rope_pairs(float* x, int rows, int ld, int heads, int rd, float base, const Meta* m, cudaStream_t st) {
+    cu_launch(k_rope_pairs, rows, rd / 2, 0, st, x, ld, heads, rd, base, m);
+}
+
+__global__ void k_softcap(float* x, size_t n, float scale, float cap) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n)
+        x[i] = cap * tanhf(x[i] * scale / cap);
+}
+
+void op_softcap(float* x, size_t n, float scale, float cap, cudaStream_t st) {
+    cu_launch(k_softcap, (unsigned)((n + 255) / 256), 256, 0, st, x, n, scale, cap);
+}
+
 // KV element formats (KV_*): f32, f16, bf16, e4m3 (FP8 without scales: K is RMS-normed, V saturates at +-448)
 __device__ __forceinline__ float e4m3_f(uint32_t b) {
     const uint32_t s = (b & 0x80) << 24, e = b >> 3 & 15, m = b & 7;
@@ -1608,8 +1635,9 @@ __device__ __forceinline__ size_t kv_row(const int* pages, int p, size_t kvstrid
     return pages[p / KP] * kvstride + (size_t)(p % KP) * w;
 }
 
-template <int KT> __global__ void k_kv_append(const float* k, const float* v, void* Kc, void* Vc, size_t kvstride, int nkv, const Meta* m) {
-    const int t = blockIdx.x, w = nkv * AD;
+template <int KT> __global__ void k_kv_append(const float* k, const float* v, void* Kc, void* Vc, size_t kvstride, int nkv, int hd,
+                                              const Meta* m) {
+    const int t = blockIdx.x, w = nkv * hd;
     const size_t o = kv_row((m->page + m->poff[m->tseg[t]]), m->pos[t], kvstride, w);
     for (int i = threadIdx.x; i < w; i += blockDim.x) {
         kv_put<KT>(Kc, o + i, k[(size_t)t * w + i]);
@@ -1618,15 +1646,15 @@ template <int KT> __global__ void k_kv_append(const float* k, const float* v, vo
 }
 
 void op_kv_append(const float* k, const float* v, void* Kc, void* Vc, size_t kvstride, int kvt, int nkv, int T, const Meta* m,
-                  cudaStream_t st) {
+                  cudaStream_t st, int hd) {
     if (kvt == 0)
-        cu_launch(k_kv_append<0>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, m);
+        cu_launch(k_kv_append<0>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, hd, m);
     else if (kvt == 2)
-        cu_launch(k_kv_append<2>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, m);
+        cu_launch(k_kv_append<2>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, hd, m);
     else if (kvt == 3)
-        cu_launch(k_kv_append<3>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, m);
+        cu_launch(k_kv_append<3>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, hd, m);
     else
-        cu_launch(k_kv_append<1>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, m);
+        cu_launch(k_kv_append<1>, T, 256, 0, st, k, v, Kc, Vc, kvstride, nkv, hd, m);
 }
 
 __device__ __forceinline__ void cp16(void* s, const void* g);
@@ -1639,7 +1667,7 @@ __device__ __forceinline__ uint32_t h2u(float a, float b);
 
 // A tile is up to 128 / (nh / nkv) queries of a segment (32 at most); with the q heads of a KV head they make 128 rows that
 // share each key they read.
-constexpr int AROWS = 128, AKEYS = 32, AKL = 264;   // rows, keys a pass, halves a shared row
+constexpr int AROWS = 128, AKEYS = 32;   // rows, keys a pass
 
 __host__ __device__ inline int attn_tile_queries(int heads) {
     return min(32, AROWS / heads);
@@ -1721,45 +1749,47 @@ __global__ void k_attn_sets(const int* sel, uint32_t* sets, int ns, int qt, cons
         list[ns] = c;
 }
 
-template <int KT> struct AttnMem {
+template <int KT, int HD> struct AttnMem {
     static constexpr int EB = KT == 0 ? 4 : KT == 3 ? 1 : 2, NR = KT ? 256 : 64;   // bytes an element, blocks in the ring
-    __half kv[2 * AKEYS][AKL];                                                     // a pass's keys, then their values
-    uint8_t raw[2 * AKEYS * AD * EB];                                              // the next pass's, as stored
+    static constexpr int KL = HD + 8;                                              // halves a shared row
+    __half kv[2 * AKEYS][KL];                                                      // a pass's keys, then their values
+    uint8_t raw[2 * AKEYS * HD * EB];                                              // the next pass's, as stored
     int b[NR], page[NR];   // blocks of IBLK keys and their pages, looked up half a ring ahead
     uint32_t mask[NR];     // the queries that attend to each
 };
 
 // The keys in parts, every gridDim.z-th in a block per tile and KV head, a warp per 16 rows; q.K, the softmax and P V as flash
 // attention, with the next pass's keys and values loading meanwhile; the tiles from b0. sets (may be null: every block):
-// k_attn_sets'. k_attn_merge joins the parts.
-template <int KT> __global__ void __launch_bounds__(256)
+// k_attn_sets'. win > 0: a query sees the win positions up to its own. k_attn_merge joins the parts.
+template <int KT, int HD> __global__ void __launch_bounds__(256)
     k_attn(const float* q, const void* Kc, const void* Vc, size_t stride, int nh, int nkv, float* tmp, int parts, const uint32_t* sets,
-           int ns, const Meta* m, int b0) {
+           int ns, const Meta* m, int b0, int win) {
     extern __shared__ __align__(16) uint8_t smem[];
-    AttnMem<KT>& s = *(AttnMem<KT>*)smem;
-    constexpr int EB = AttnMem<KT>::EB, RC = AD * EB / 16, PE = AKEYS / IBLK, HALF = AttnMem<KT>::NR / 2 / PE;
-    constexpr float KS = KT == 3 ? 256.f : 1.f;   // s.kv's scale
+    AttnMem<KT, HD>& s = *(AttnMem<KT, HD>*)smem;
+    constexpr int EB = AttnMem<KT, HD>::EB, KL = AttnMem<KT, HD>::KL, RC = HD * EB / 16, PE = AKEYS / IBLK, HALF = AttnMem<KT, HD>::NR / 2 / PE;
+    constexpr float KS = KT == 3 ? 256.f : 1.f;                             // s.kv's scale
+    constexpr float QS = 1.44269504f * (HD == 256 ? 0.0625f : 0.08838834765f);   // log2(e) / sqrt(HD)
     const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, kh = blockIdx.y, G = nh / nkv;
     int seg, q0, nq, part = blockIdx.z;
     if (!attn_tile(m, b0 + blockIdx.x, attn_tile_queries(G), seg, q0, nq))
         return;
 
-    const int p0 = m->pos[q0], end = p0 + nq;
+    const int p0 = m->pos[q0], end = p0 + nq, bs = sets || win <= 0 ? 0 : max(0, p0 - win + 1) / IBLK;   // (the window's first block)
     const int* pages = m->page + m->poff[seg];
     const uint32_t *map = sets ? sets + (size_t)blockIdx.x * 3 * ns : nullptr, *list = map + ns;
-    const int n = sets ? (int)list[ns] : (end + IBLK - 1) / IBLK, passes = (n + PE - 1) / PE;   // blocks of keys
+    const int n = sets ? (int)list[ns] : (end + IBLK - 1) / IBLK - bs, passes = (n + PE - 1) / PE;   // blocks of keys
 
     // the warp's rows g and g + 8: the query in the tile, the head; their q as the A operand
     int qi[2], hd[2];
-    uint32_t qf[16][4];
+    uint32_t qf[HD / 16][4];
 #pragma unroll
     for (int r = 0; r < 2; r++) {
         const int row = (tid >> 5) * 16 + g + 8 * r;
         qi[r] = row / G;
         hd[r] = row % G;
-        const float* x = q + ((size_t)(q0 + min(qi[r], nq - 1)) * nh + kh * G + hd[r]) * AD + 2 * t;
+        const float* x = q + ((size_t)(q0 + min(qi[r], nq - 1)) * nh + kh * G + hd[r]) * HD + 2 * t;
 #pragma unroll
-        for (int k = 0; k < 16; k++)
+        for (int k = 0; k < HD / 16; k++)
 #pragma unroll
             for (int i = 0; i < 2; i++)
                 qf[k][2 * i + r] = h2u(x[k * 16 + i * 8], x[k * 16 + i * 8 + 1]);
@@ -1767,7 +1797,7 @@ template <int KT> __global__ void __launch_bounds__(256)
 
     auto look = [&](int k) {   // the blocks of passes k .. k + HALF - 1
         for (int i = tid; i < HALF * PE; i += 256) {
-            const int e = (part + (k + i / PE) * parts) * PE + i % PE, b = sets ? (int)list[min(e, n - 1)] : min(e, n - 1);
+            const int e = (part + (k + i / PE) * parts) * PE + i % PE, b = sets ? (int)list[min(e, n - 1)] : bs + min(e, n - 1);
             const int at = k % (2 * HALF) * PE + i;
             s.b[at] = b;
             s.page[at] = pages[b / (KP / IBLK)];
@@ -1778,7 +1808,7 @@ template <int KT> __global__ void __launch_bounds__(256)
 #pragma unroll
         for (int i = tid; i < 2 * AKEYS * RC; i += 256) {
             const int r = i / RC, at = k % (2 * HALF) * PE + r % AKEYS / IBLK, j = min(s.b[at] * IBLK + r % IBLK, end - 1);
-            const size_t a = s.page[at] * stride + (size_t)(j % KP) * nkv * AD + kh * AD;
+            const size_t a = s.page[at] * stride + (size_t)(j % KP) * nkv * HD + kh * HD;
             cp16(s.raw + i * 16, (const uint8_t*)(r < AKEYS ? Kc : Vc) + a * EB + i % RC * 16);
         }
         cp_commit();
@@ -1788,7 +1818,7 @@ template <int KT> __global__ void __launch_bounds__(256)
     const __half* vp = s.kv[AKEYS + (lane & 7) + ((lane >> 3) & 1) * 8] + (lane >> 4) * 8;
     for (; part < parts; part += gridDim.z) {
         const int np = (passes - part + parts - 1) / parts;
-        float o[32][4] = {}, mx[2] = { -1e30f, -1e30f }, den[2] = {};
+        float o[HD / 8][4] = {}, mx[2] = { -1e30f, -1e30f }, den[2] = {};
         if (np > 0) {
             __syncthreads();
             look(0);
@@ -1800,7 +1830,7 @@ template <int KT> __global__ void __launch_bounds__(256)
             cp_wait<0>();
             __syncthreads();
 #pragma unroll
-            for (int i = tid; i < 2 * AKEYS * AD / 8; i += 256) {   // 8 elements; e4m3's bits moved into a half's are the value / 256
+            for (int i = tid; i < 2 * AKEYS * HD / 8; i += 256) {   // 8 elements; e4m3's bits moved into a half's are the value / 256
                 uint32_t h[4];
                 if constexpr (KT == 3) {
                     const uint2 w = ((const uint2*)s.raw)[i];
@@ -1820,7 +1850,7 @@ template <int KT> __global__ void __launch_bounds__(256)
                     for (int c = 0; c < 4; c++)
                         h[c] = KT == 1 ? v[c] : h2u(__uint_as_float(v[c] << 16), __uint_as_float(v[c] & 0xffff0000u));
                 }
-                *(uint4*)(s.kv[i / (AD / 8)] + i % (AD / 8) * 8) = make_uint4(h[0], h[1], h[2], h[3]);
+                *(uint4*)(s.kv[i / (HD / 8)] + i % (HD / 8) * 8) = make_uint4(h[0], h[1], h[2], h[3]);
             }
 
             if ((k + 1) % HALF == 0 && k + 1 < np)
@@ -1831,11 +1861,11 @@ template <int KT> __global__ void __launch_bounds__(256)
 
             float sc[4][4] = {};
 #pragma unroll
-            for (int i = 0; i < 16; i++)
+            for (int i = 0; i < HD / 16; i++)
 #pragma unroll
                 for (int j = 0; j < 4; j += 2) {
                     uint32_t v[4];
-                    ldsm4(v, kp + j * 8 * AKL + i * 16);
+                    ldsm4(v, kp + j * 8 * KL + i * 16);
                     mma(sc[j], qf[i], v);
                     mma(sc[j + 1], qf[i], v + 2);
                 }
@@ -1848,7 +1878,8 @@ template <int KT> __global__ void __launch_bounds__(256)
 #pragma unroll
                 for (int e = 0; e < 4; e++) {
                     const int r = e >> 1;
-                    sc[j][e] = (mask >> qi[r] & 1) && p + (e & 1) <= qi[r] ? sc[j][e] * (KS * 1.44269504f / 16.f) : -1e30f;
+                    const bool in = p + (e & 1) <= qi[r] && (win <= 0 || p + (e & 1) > qi[r] - win);
+                    sc[j][e] = (mask >> qi[r] & 1) && in ? sc[j][e] * (KS * QS) : -1e30f;
                     next[r] = fmaxf(next[r], sc[j][e]);
                 }
             }
@@ -1871,16 +1902,16 @@ template <int KT> __global__ void __launch_bounds__(256)
                     pf[j >> 1][(j & 1) * 2 + r] = h2u(a, b);
                 }
 #pragma unroll
-            for (int d = 0; d < 32; d++)
+            for (int d = 0; d < HD / 8; d++)
 #pragma unroll
                 for (int e = 0; e < 4; e++)
                     o[d][e] *= old[e >> 1];
 #pragma unroll
             for (int i = 0; i < 2; i++)
 #pragma unroll
-                for (int d = 0; d < 32; d += 2) {
+                for (int d = 0; d < HD / 8; d += 2) {
                     uint32_t v[4];
-                    ldsm4t(v, vp + i * 16 * AKL + d * 8);
+                    ldsm4t(v, vp + i * 16 * KL + d * 8);
                     mma(o[d], pf[i], v);
                     mma(o[d + 1], pf[i], v + 2);
                 }
@@ -1892,41 +1923,42 @@ template <int KT> __global__ void __launch_bounds__(256)
             if (qi[r] >= nq)
                 continue;
 
-            float* dst = tmp + (((size_t)(q0 + qi[r]) * nh + kh * G + hd[r]) * parts + part) * (AD + 2);
+            float* dst = tmp + (((size_t)(q0 + qi[r]) * nh + kh * G + hd[r]) * parts + part) * (HD + 2);
             if (np > 0)
 #pragma unroll
-                for (int d = 0; d < 32; d++)
+                for (int d = 0; d < HD / 8; d++)
 #pragma unroll
                     for (int e = 0; e < 2; e++)
                         dst[d * 8 + 2 * t + e] = o[d][2 * r + e] * KS;
             if (!t) {
-                dst[AD] = mx[r] * .69314718056f;
-                dst[AD + 1] = den[r];
+                dst[HD] = mx[r] * .69314718056f;
+                dst[HD + 1] = den[r];
             }
         }
     }
 }
 
-__global__ void k_attn_merge(const float* tmp, const float* gate, float* out, int parts) {
-    const int row = blockIdx.x, d = threadIdx.x;
-    const float* src = tmp + (size_t)row * parts * (AD + 2);
+// a block of hd threads a row (query and head); gate: the row's gate at gate + row * gs
+__global__ void k_attn_merge(const float* tmp, const float* gate, int gs, float* out, int parts) {
+    const int row = blockIdx.x, d = threadIdx.x, hd = blockDim.x;
+    const float* src = tmp + (size_t)row * parts * (hd + 2);
     float mx = -INFINITY, sum = 0, acc = 0;
     for (int i = 0; i < parts; i++)
-        mx = fmaxf(mx, src[i * (AD + 2) + AD]);
+        mx = fmaxf(mx, src[i * (hd + 2) + hd]);
     for (int i = 0; i < parts; i++) {
-        const float* p = src + i * (AD + 2);
-        if (!(p[AD + 1] > 0))   // no keys
+        const float* p = src + i * (hd + 2);
+        if (!(p[hd + 1] > 0))   // no keys
             continue;
-        const float scale = __expf(p[AD] - mx);
-        sum += p[AD + 1] * scale;
+        const float scale = __expf(p[hd] - mx);
+        sum += p[hd + 1] * scale;
         acc += p[d] * scale;
     }
 
-    out[(size_t)row * AD + d] = acc / sum * sigm(gate[(size_t)row * 2 * AD + AD + d]);
+    out[(size_t)row * hd + d] = acc / sum * sigm(gate[(size_t)row * gs + d]);
 }
 
 void op_attn(const float* q, const void* Kc, const void* Vc, size_t kvstride, int kvt, int nh, int nkv, const float* qg, float* out, int T,
-             int nseg, int ctx, const Meta* m, const int* sel, cudaStream_t st, float* tmp, float* sets) {
+             int nseg, int ctx, const Meta* m, const int* sel, cudaStream_t st, float* tmp, float* sets, int hd, int win, int gs) {
     // the keys in as many parts as fill the GPU's SMs best, a block each. Decode steps: a graph serves any segments, and a fixed
     // split keeps a sequence's sums independent of the others' rows; a block takes several parts where there are many rows (as
     // short a run as possible, a block's start counted as one more part)
@@ -1943,9 +1975,15 @@ void op_attn(const float* q, const void* Kc, const void* Vc, size_t kvstride, in
 
     auto run = [&](auto kt, int b0, int nb) {
         constexpr int KT = decltype(kt)::value;
-        cudaFuncSetAttribute(k_attn<KT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(AttnMem<KT>));
-        cu_launch(k_attn<KT>, dim3(nb, nkv, nz), 256, sizeof(AttnMem<KT>), st, q, Kc, Vc, kvstride, nh, nkv, tmp, parts,
-                  sel ? (const uint32_t*)sets : nullptr, ns, m, b0);
+        auto go = [&](auto k, size_t mem) {
+            cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)mem);
+            cu_launch(k, dim3(nb, nkv, nz), 256, mem, st, q, Kc, Vc, kvstride, nh, nkv, tmp, parts, sel ? (const uint32_t*)sets : nullptr,
+                      ns, m, b0, win);
+        };
+        if (hd == 128)
+            go(k_attn<KT, 128>, sizeof(AttnMem<KT, 128>));
+        else
+            go(k_attn<KT, 256>, sizeof(AttnMem<KT, 256>));
     };
     const int per = sel ? (MT + 2) / 3 : tiles;   // tiles a pass: as many sets as sets holds
     for (int b0 = 0; b0 < tiles; b0 += per) {
@@ -1961,7 +1999,7 @@ void op_attn(const float* q, const void* Kc, const void* Vc, size_t kvstride, in
         else
             run(std::integral_constant<int, 3>{}, b0, nb);
     }
-    cu_launch(k_attn_merge, T * nh, 256, 0, st, tmp, qg, out, parts);
+    cu_launch(k_attn_merge, T * nh, hd, 0, st, tmp, gs ? qg : qg + hd, gs ? gs : 2 * hd, out, parts);
 }
 
 // ---- QSA's indexer

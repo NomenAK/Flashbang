@@ -158,13 +158,13 @@ struct Config {
             "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
             "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");
         add("dflash", "auto", "restart", "Model and server", "choice", "auto,0,1",
-            "Qwen3.8 Flash Next, Qwen4 35B A3B and Qwen3.8 27B: draft with the package's DFlash2 drafter (incoai's, RadixArk's, "
-            "z-lab's: 5 layers over the model's hidden states, a block of 7 drafts a step; on the last GPU 725 MiB and a 45 MiB "
-            "context ring per drafting slot, the 35B's 514 and 11 MiB, the 27B's 1.25 GiB and 45 MiB) instead of its MTP layer; a "
-            "step verifies those whose chance to stand (and every one before them) pays for its rows, up to mtp_depth (auto: Flash "
-            "Next's, faster than MTP up to 4 streams, and the 35B's while Residual view is on, whose pictures read the drafter's "
-            "inputs; the others' are faster writing code greedily, not prose, and the 35B's slower thinking or sampling: "
-            "TUNING.md)");
+            "Qwen3.8 Flash Next, Qwen4 35B A3B, Qwen3.8 27B and Muse Glimmer 1.5: draft with the package's DFlash2 drafter "
+            "(incoai's, RadixArk's, z-lab's, Meta's: 5 layers over the model's hidden states, a block of 7 drafts a step; on the "
+            "last GPU 725 MiB and a 45 MiB context ring per drafting slot, the 35B's 514 and 11 MiB, the 27B's 1.25 GiB and 45 MiB, "
+            "Glimmer's 1.74 GiB and 45 MiB) instead of its MTP layer; a step verifies those whose chance to stand (and every one "
+            "before them) pays for its rows, up to mtp_depth (auto: Flash Next's, faster than MTP up to 4 streams, Glimmer's, which "
+            "has no MTP layer, and the 35B's while Residual view is on, whose pictures read the drafter's inputs; the others' are "
+            "faster writing code greedily, not prose, and the 35B's slower thinking or sampling: TUNING.md)");
         add("mtp_streams", "0", "drain", "Model and server", "int", "",
             "drafts only while at most this many streams run (QFN's and DeepSeek's drafts pay at light load; under load their GPUs are "
             "better used without), and that many slots keep what undoes a rejected draft: QFN's and Mistral 5 Nano's a second state "
@@ -210,12 +210,13 @@ struct Config {
             "the bundled vision encoder: images in chat requests; its weights and workspace take VRAM from its GPU (vision_gpu): from "
             "QFN's expert cache, from a dense model's slots");
         add("vision_max_tokens", "1024", "restart", "Model and server", "int", "",
-            "the largest image, in tokens (2 x 2 patches of 16 pixels each; Inkling's of 20, GLM's of 14); the front end scales bigger ones down");
+            "the largest image, in tokens (2 x 2 patches of 16 pixels each; Inkling's of 20, GLM's and Muse Glimmer's of 14; "
+            "Glimmer's 4096 at most); the front end scales bigger ones down");
         add("vision_gpu", "-1", "restart", "Model and server", "int", "",
             "the GPU the vision encoder runs on, between that GPU's steps (-1: the one with the most SMs)");
         add("vision_q8", "0", "restart", "Model and server", "bool", "",
-            "Mistral 5 Nano: the vision encoder's matrices in 8 bits (Q8_0 blocks, made as it loads; 1.8 GB instead of 3.3), "
-            "multiplied as f16");
+            "Mistral 5 Nano and Muse Glimmer: the vision encoder's matrices in 8 bits (Q8_0 blocks, made as it loads; Mistral's "
+            "1.8 GB instead of 3.3, Glimmer's 2.1 instead of 3.85, its first two blocks' kept f16), multiplied as f16");
         add("stats", "", "restart", "Model and server", "str", "",
             "routing statistics for the expert cache (empty: expert-stats.bin next to the model; other models than Qwen3.8 "
             "Flash Next: expert-stats-<id>.bin)");

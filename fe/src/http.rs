@@ -499,7 +499,7 @@ async fn chat_output(app: &App, request: Value) -> Result<(Output, Value)> {
     let recommended = api::recommended(&session.id, crate::tokenizer::Tokens::opens_thinking(&prompt));
     let sampling = Sampling::parse(&request, session.tokens.vocab, &recommended)?;
     let mut pictures = pictures(&request, &meta, session.tokens.kind).await?;
-    let pad = session.tokens.kind.pad();
+    let (pad, (open, close)) = (session.tokens.kind.pad(), session.tokens.kind.frame());
     if !pictures.is_empty() {
         if ids.iter().filter(|&&n| n == pad).count() != pictures.len() {
             return Err(ApiError::bad(
@@ -512,11 +512,13 @@ async fn chat_output(app: &App, request: Value) -> Result<(Output, Value)> {
         for token in ids {
             if token == pad {
                 let picture = next.next().unwrap();
+                expanded.extend_from_slice(open);
                 picture.position = expanded.len();
                 expanded.extend(std::iter::repeat_n(
                     token,
                     (picture.nx * picture.ny) as usize,
                 ));
+                expanded.extend_from_slice(close);
             } else {
                 expanded.push(token);
             }
@@ -543,18 +545,24 @@ async fn chat_output(app: &App, request: Value) -> Result<(Output, Value)> {
         let item = config["items"].as_array().into_iter().flatten().find(|s| s["key"] == key);
         item.and_then(|s| s["value"].as_str()).unwrap_or("")
     });
-    // the reasoning the prompt opens, or Mistral's, which its model opens itself with its first token: the engine counts
-    // the budget from the first token, so one more for that [THINK] (a budget of none: the close opens it)
-    let mistral = session.tokens.kind == vision::Kind::Mistral;
-    let think = match session.tokens.tokenizer.token_to_id(if mistral { "[/THINK]" } else { "</think>" }) {
-        Some(end) if mistral || crate::tokenizer::Tokens::opens_thinking(&prompt) => {
+    // the reasoning the prompt opens, or Mistral's and Glimmer's, which their model opens itself with its first tokens
+    // ([THINK]; Glimmer's " to=self<|message|>", a message <|eom|> ends): the engine counts the budget from the first
+    // token, so more for those (a budget of none: the close opens it). Glimmer's reply that skips its reasoning is closed
+    // as well if it runs past the budget.
+    let (opener, end) = match session.tokens.kind {
+        vision::Kind::Mistral => ("[THINK]", "[/THINK]"),
+        vision::Kind::Glimmer => (crate::text::GLIMMER_SELF, "<|eom|>"),
+        _ => ("", "</think>"),
+    };
+    let think = match session.tokens.tokenizer.token_to_id(end) {
+        Some(end) if !opener.is_empty() || crate::tokenizer::Tokens::opens_thinking(&prompt) => {
             api::reasoning_budget(&request, setting, &effort, maximum)?.map(|budget| {
-                let open = if mistral && budget == 0 { "[THINK]" } else { "" };
+                let opened = if budget > 0 { session.tokens.encode(opener).unwrap().len() } else { 0 };
                 let close = api::thinking_close(!options.tools.is_empty(), session.tokens.kind);
                 Think {
-                    budget: budget as u32 + u32::from(mistral && budget > 0),
+                    budget: (budget + opened) as u32,
                     end,
-                    close: session.tokens.encode(&format!("{open}{close}")).unwrap(),
+                    close: session.tokens.encode(&format!("{}{close}", if budget == 0 { opener } else { "" })).unwrap(),
                 }
             })
         }
@@ -725,8 +733,12 @@ async fn chat_tokens(State(app): State<Arc<App>>, request: JsonBody) -> Result<J
         .await
         .map_err(|e| ApiError::bad(e.to_string(), "messages"))?
         .map_err(|e| ApiError::bad(e.to_string(), "messages"))?;
-    let pad = session.tokens.kind.pad();
-    let images: usize = pictures(&request, &meta, session.tokens.kind).await?.iter().map(|p| (p.nx * p.ny) as usize).sum();
+    let (pad, (open, close)) = (session.tokens.kind.pad(), session.tokens.kind.frame());
+    let images: usize = pictures(&request, &meta, session.tokens.kind)
+        .await?
+        .iter()
+        .map(|p| (p.nx * p.ny) as usize + open.len() + close.len())
+        .sum();
     Ok(Json(json!({"tokens":ids.iter().filter(|&&n| n != pad).count() + images, "context":meta["ctx"]})))
 }
 
@@ -1325,12 +1337,12 @@ fn test_prefill(app: &App) -> Result<Json<Value>> {
     });
     Ok(Json(json!({"id":id, "prompt":ids.len()})))
 }
-// the chat template's options for a reply without reasoning: Inkling's and GLM's have no thinking switch (their least effort:
-// none, low)
+// the chat template's options for a reply without reasoning: Inkling's, GLM's and Glimmer's have no thinking switch (their
+// least effort: none, low, low)
 fn plain(session: &crate::backend::Session) -> serde_json::Map<String, Value> {
     let effort = match session.tokens.kind {
         vision::Kind::Inkling => Some("none"),
-        vision::Kind::Glm => Some("low"),
+        vision::Kind::Glm | vision::Kind::Glimmer => Some("low"),
         _ => None,
     };
     [("enable_thinking".into(), json!(false))]

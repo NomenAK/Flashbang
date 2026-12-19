@@ -12,6 +12,7 @@ struct Mind {
     int K = 0;                  // floats a row (0: no projection loaded)
     int special = 0;            // token ids from here on are the chat template's: not in a picture
     int first = 0;              // nor those below this (Mistral 5 Nano's: its first 1000)
+    int head = -1, body = -1;   // nor a message's header, head .. body (Muse Glimmer's <|start|>assistant to=user<|message|>)
     bool ready = false;         // the language model has such taps (set before its stages are laid out)
     atomic<uint32_t> id{ 0 };   // the followed sequence (0: none)
 
@@ -46,13 +47,21 @@ struct Mind {
     int take(float* x, int most, int& upto) {
         lock_guard l(mu);
         upto = len;
+        int p0 = len;   // the run of positions held, p0 .. len - 1
+        while (p0 > 0 && len - p0 < RING && pos.size() && pos[(p0 - 1) % RING] == p0 - 1)
+            p0--;
         vector<int> at;
-        for (int p = len - 1; p >= 0 && pos.size() && pos[p % RING] == p && (int)at.size() < most; p--)
-            if (tok[p % RING] >= first && tok[p % RING] < special)
+        bool hdr = false;
+        for (int p = p0; p < len; p++) {
+            const int t = tok[p % RING];
+            hdr = t == head || (hdr && t != body);
+            if (!hdr && t >= first && t < special)
                 at.push_back(p % RING);
-        for (size_t i = 0; i < at.size(); i++)
-            memcpy(x + i * K, &rows[(size_t)at[at.size() - 1 - i] * K], K * 4);
-        return (int)at.size();
+        }
+        const size_t a = at.size() > (size_t)most ? at.size() - most : 0;
+        for (size_t i = a; i < at.size(); i++)
+            memcpy(x + (i - a) * K, &rows[(size_t)at[i] * K], K * 4);
+        return (int)(at.size() - a);
     }
 
 private:

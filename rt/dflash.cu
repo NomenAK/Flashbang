@@ -451,6 +451,7 @@ template <class S> void df_swiglu(const float* gu, float* h, int n, cudaStream_t
 DF_OPS(Flash)
 DF_OPS(A3B)
 DF_OPS(D27)
+DF_OPS(Mg)
 DF_OPS(Glm)
 
 void df_walk(const float* cval, const int* cidx, const int* ccnt, int ccap, const float* gate, const void* prev, const void* next, int* did,

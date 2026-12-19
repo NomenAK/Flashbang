@@ -4,9 +4,18 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
-## [Unreleased]
+## [0.16.0] - 2026-12-18
 
 ### Added
+
+- **Muse Glimmer 1.5**, Meta's 30B dense model (attention in every layer, 3 of 4 within a 2048-token window): Q2, Q3
+  and Q4 packages (16, 19 and 21 GB), the Q4 Meta's own Q4_K GGUF, the Q2 and Q3 quantized from the BF16 with an
+  importance matrix. It runs on the GPU only. It sees images (its Perception Encoder, in the packages; Vision in 8 bits
+  is optional), calls tools (streamed), and takes reasoning effort low, medium, high or xhigh (its default). Meta's
+  DFlash2 drafter drafts by default, since the model has no MTP layer: the Q4 decodes one stream at 59 tokens a second
+  with it and 49 without on an RTX 4090 (four streams at 61 and 49 each), 53 and 42 on an RTX 3090. Refusal override
+  applies OpenUncensored's abliteration (its author counts 5 refusals of 100 harmful requests in place of 99). Not yet:
+  code completion, Residual view.
 
 - Mistral 5 Nano's vision encoder in 8 bits (Vision in 8 bits, in the model's settings, off by default): 1.8 GB of
   VRAM instead of 3.3 for experts or context, its image tokens within a few percent of the f16 encoder's.

@@ -5,7 +5,7 @@
 // The engine code that runs a model
 enum class Arch {
     QFN,     // rt/qfn.h: GDN / attention hybrid with routed experts, n-gram embeddings and hyper-connections (qwen4exp)
-    DENSE,   // rt/dense.h: GDN / attention hybrid with a SwiGLU FFN (llama.cpp's qwen35)
+    DENSE,   // rt/dense.h: GDN / attention hybrid with a SwiGLU FFN (llama.cpp's qwen35); Muse Glimmer's attention-only variant
     DSF,     // rt/dsf.h: sparse latent attention with routed experts, Engram n-grams and hyper-connections (deepseek41)
     INK,     // rt/ink.h: a looped MoE with relative-position attention and short convolutions (inkling2_loop)
     GLM,     // rt/glm.h: KDA / sparse latent attention hybrid with routed experts and hyper-connections (glm5-next)

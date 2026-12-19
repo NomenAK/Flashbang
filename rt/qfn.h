@@ -674,13 +674,21 @@ template <class S> struct Dflash {
 
     // ---- a step's jobs (P: a pipe; h its last stage)
 
+    // a stage's drafter (a dense model's df holds one of each of its shapes)
+    template <class M> static Dflash& of(M* h) {
+        if constexpr (std::is_same_v<std::decay_t<decltype(h->df)>, Dflash>)
+            return h->df;
+        else
+            return h->df.template get<Dflash>();
+    }
+
     // into the last stage, before its first layer l: the taps of the earlier ones, uploaded by ups
     template <class P> static void carry(Step* s, P& pipe, int l, int T, Job* prev, vector<Job*>& ups) {
         auto* m = &pipe.at(l);
         for (int k = 0; k < NT; k++) {
-            if (m->df.tapped[k] >= l)
+            if (of(m).tapped[k] >= l)
                 continue;
-            auto* from = &pipe.at(m->df.tapped[k]);
+            auto* from = &pipe.at(of(m).tapped[k]);
             const size_t o = (size_t)k * D, pitch = (size_t)NT * D * 4;
             auto copy = [&](GpuLane* on, int dir, float* dst, const float* src) {
                 Job* j = add_job(s, on, K_COPY, l, dir);
@@ -691,9 +699,9 @@ template <class S> struct Dflash {
                 };
                 return j;
             };
-            Job* down = copy(from->g, 2, m->df.htaps + o, from->df.taps + o);
+            Job* down = copy(from->g, 2, of(m).htaps + o, of(from).taps + o);
             edge(prev, down);
-            Job* up = copy(m->g, 1, m->df.taps + o, m->df.htaps + o);
+            Job* up = copy(m->g, 1, of(m).taps + o, of(m).htaps + o);
             edge(down, up);
             ups.push_back(up);
         }
@@ -702,7 +710,7 @@ template <class S> struct Dflash {
     // the followed sequence's last rows of the step to g_mind, after `after`
     template <class M> static void mind_job(Step* s, M* h, CpuLane* cpu, const vector<Seg>& sg, shared_ptr<vector<int>> tok, Job* after) {
         const uint32_t id = g_mind.id;
-        if (!id || !h->df.hmind)
+        if (!id || !of(h).hmind)
             return;
 
         int r = 0;
@@ -717,11 +725,11 @@ template <class S> struct Dflash {
             down->what = C_RESIDUAL;
             down->aux = (uint32_t)(n * w * 4);
             down->gpu = [h, a, n, w](Job&, void* st) {
-                CK(cudaMemcpyAsync(h->df.hmind, h->df.taps + a * w, n * w * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+                CK(cudaMemcpyAsync(of(h).hmind, of(h).taps + a * w, n * w * 4, cudaMemcpyDeviceToHost, (cudaStream_t)st));
             };
             edge(after, down);
             Job* put = add_job(s, cpu, K_HEAD, -1);
-            put->cpu = [h, tok, id, a, n](Job&, int) { g_mind.put(id, h->hm->pos + a, tok->data() + a, h->df.hmind, n); };
+            put->cpu = [h, tok, id, a, n](Job&, int) { g_mind.put(id, h->hm->pos + a, tok->data() + a, of(h).hmind, n); };
             edge(down, put);
             return;
         }
@@ -731,13 +739,13 @@ template <class S> struct Dflash {
     template <class M>
     static Job* seed_job(Step* s, M* h, CpuLane* cpu, shared_ptr<vector<int>> tok, int T, int key, Job* after, const vector<Job*>& ups) {
         Job* seed = add_job(s, h->g, K_MTP, -1, 0);
-        seed->gpu = [h, T, key](Job&, void* q) { h->run(key, T, (cudaStream_t)q, [=](cudaStream_t st) { h->df.seed(*h, T, st); }); };
+        seed->gpu = [h, T, key](Job&, void* q) { h->run(key, T, (cudaStream_t)q, [=](cudaStream_t st) { of(h).seed(*h, T, st); }); };
         edge(after, seed);
         for (Job* f : ups)
             edge(f, seed);
         if (dump_file()) {
             Job* dj = add_job(s, cpu, K_HEAD, -1);
-            dj->cpu = [h, tok, T](Job&, int) { h->df.dump_rows(h->g->device, *h->hm, tok->data(), T); };
+            dj->cpu = [h, tok, T](Job&, int) { of(h).dump_rows(h->g->device, *h->hm, tok->data(), T); };
             edge(seed, dj);
             seed = dj;
         }
@@ -761,7 +769,7 @@ template <class S> struct Dflash {
         Job* din = add_job(s, cpu, K_MTP, -1);
         din->cpu = [h, segs, ds, s](Job&, int) {
             s->mtp_t0 = now_ns();
-            h->df.plan(h->tc.model.get("token_embd.weight"), *segs, *ds);
+            of(h).plan(h->tc.model.get("token_embd.weight"), *segs, *ds);
         };
         edge(smp, din);
         Job* dup = add_job(s, h->g, K_COPY, -1, 1);
@@ -769,27 +777,27 @@ template <class S> struct Dflash {
         dup->aux = (uint32_t)(sizeof(Meta) + (size_t)nd * BS * D * 4);
         dup->gpu = [h, nd](Job&, void* q) {
             const auto st = (cudaStream_t)q;
-            Dflash& d = h->df;
+            Dflash& d = of(h);
             CK(cudaMemcpyAsync(d.md, d.hm, meta_bytes(*d.hm), cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(d.x, d.hx, (size_t)nd * BS * D * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(d.did, d.hdid, NDM * 4, cudaMemcpyHostToDevice, st));
         };
         edge(din, dup);
         Job* dp = add_job(s, h->g, K_MTP, -1, 0);
-        dp->gpu = [h, nd, key](Job&, void* q) { h->run(key + 1, nd * BS, (cudaStream_t)q, [=](cudaStream_t st) { h->df.pass(*h, nd, st); }); };
+        dp->gpu = [h, nd, key](Job&, void* q) { h->run(key + 1, nd * BS, (cudaStream_t)q, [=](cudaStream_t st) { of(h).pass(*h, nd, st); }); };
         edge(dup, dp);
         edge(seed, dp);
         seed->hold = 1, dp->hold = 2;
         Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
         drafts->what = C_DRAFTS;
         drafts->gpu = [h](Job&, void* q) {
-            CK(cudaMemcpyAsync(h->df.hdid, h->df.did, BS * NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
-            CK(cudaMemcpyAsync(h->df.hconf, h->df.conf, BS * NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+            CK(cudaMemcpyAsync(of(h).hdid, of(h).did, BS * NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+            CK(cudaMemcpyAsync(of(h).hconf, of(h).conf, BS * NDM * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
         };
         edge(dp, drafts);
         Job* to_segs = add_job(s, cpu, K_MTP, -1);
         to_segs->cpu = [h, segs, ds, s](Job&, int) {
-            Dflash& d = h->df;
+            Dflash& d = of(h);
             s->mtp_ns = now_ns() - s->mtp_t0;
             for (int g = 0; g < (int)ds->size(); g++) {
                 Seg& sq = (*segs)[(*ds)[g]];

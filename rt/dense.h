@@ -15,6 +15,12 @@
 // and chained (mtp_depth > 1) as QFN's, each further draft from the layer again with RMSNorm(x; shared_head_norm) in
 // place of RMSNorm(x_L; output_norm) and the previous draft as next, one position on. Or by the 27B's DFlash2 drafter
 // (dflash; qfn.h's Dflash), which taps the residual ahead of its target layers.
+// Muse Glimmer 1.5 (llama.cpp's muse-glimmer, mg) runs here too: every layer gated attention (heads of 128; a sliding
+// window of WIN positions with rotary in pairs, every 4th layer global without rotary), each sublayer's output
+// RMS-normed before it is added (eps 1e-8), the output gate its own projection (attn_gate) of the normed input:
+//   x = RMSNorm(E[tok]);  per layer: x += RMSNorm(o(sigmoid(gate h) * attn(RMSNorm(q h; q_norm), RMSNorm(k h; k_norm), v h));
+//   post_attention_norm), h = RMSNorm(x; attn_norm);  x += RMSNorm(FFN(RMSNorm(x; ffn_norm)); post_ffw_norm)
+//   logits = cap tanh(scale W_out RMSNorm(x; output_norm) / cap)
 #include "../src/std.h"
 #include "qfn.h"
 
@@ -23,6 +29,8 @@ using qfn::Seg;
 using qfn::Wt;
 
 // the model's shape, set once by shape() before any Model exists (the head sizes are the kernels': 128 and 256)
+inline bool mg = false;            // Muse Glimmer (above)
+inline int WIN = 0;                // its sliding window, positions
 inline int D = 0;                  // residual width
 inline int FF = 0;                 // FFN width
 inline int NL = 0;                 // layers: GDN, and attention every 4th (l % 4 == 3)
@@ -33,15 +41,18 @@ inline int GV = 0;                 // GDN v heads
 inline int QKV = 0;                // GDN q | k | v row
 inline int AH = 0;                 // attention q heads
 inline int AKV = 0;                // attention kv heads
-constexpr int AD = 256;            // attention head size
+inline int AD = 256;               // attention head size (Muse Glimmer's 128)
 inline int NV = 0;                 // vocabulary
 
 // the step's limits
 constexpr int TMAX = MT, LMAX = MS;   // tokens and logit rows per step
 inline int& CTX = context_tokens;
 
-inline bool attn(int l) {
+inline bool global(int l) {
     return l % 4 == 3;
+}
+inline bool attn(int l) {
+    return mg || global(l);
 }
 
 // one wave's view of one pipeline stage, as qfn::Model's
@@ -58,8 +69,9 @@ struct Model {
         Wt ssm_norm, ssm_out;   // gated RMSNorm, output projection
 
         // attention mixer
-        Wt q, k, v, o;       // projections (q rows carry the output gate)
+        Wt q, k, v, o;       // projections (q rows carry the output gate; Muse Glimmer's is gate)
         Wt q_norm, k_norm;   // per-head RMSNorms
+        Wt post_mix, post_ffn;   // Muse Glimmer: RMSNorms of the attention's and the FFN's output
 
         // FFN
         Wt ffn_gate, ffn_up, ffn_down;   // SwiGLU
@@ -90,6 +102,7 @@ struct Model {
     // hyperparameters
     float eps = 1e-6f;   // RMSNorm epsilon
     float rope_base = 1e7f;
+    float logit_scale = 1, softcap = 0;   // Muse Glimmer's head
 
     // weights
     vector<Layer> L = vector<Layer>(NL);
@@ -173,7 +186,30 @@ struct Model {
     Meta *mc = nullptr, *hmc = nullptr;          // a Meta per level after the first, and its host staging
     float *dprob = nullptr, *hdprob = nullptr;   // the draft head's probability of each draft (dids' layout)
 
-    using Df = qfn::Dflash<dfl::D27>;
+    // the DFlash2 drafter of the model's shape: z-lab's for the 27B, Meta's for Muse Glimmer (main.cpp checks the
+    // manifest's); its ring is the active one's
+    struct Df {
+        using A = qfn::Dflash<dfl::D27>;
+        using B = qfn::Dflash<dfl::Mg>;
+        A a;
+        B b;
+        void* ring = nullptr;
+        static inline size_t RB = 0;   // a slot's context ring, bytes (shape())
+        template <class T> T& get() {
+            if constexpr (std::is_same_v<T, B>)
+                return b;
+            else
+                return a;
+        }
+        template <class F> void on(F f) { mg ? f(b) : f(a); }
+        void share(void* r) {
+            ring = a.ring = b.ring = r;
+        }
+        static size_t pinned_bytes(bool last) { return mg ? B::pinned_bytes(last) : A::pinned_bytes(last); }
+        template <class... X> static void carry(X&&... x) { mg ? B::carry(x...) : A::carry(x...); }
+        template <class... X> static Job* seed_job(X&&... x) { return mg ? B::seed_job(x...) : A::seed_job(x...); }
+        template <class... X> static void draft_jobs(X&&... x) { mg ? B::draft_jobs(x...) : A::draft_jobs(x...); }
+    };
     Df df;                                                   // the DFlash2 drafter
     bool df_on() const { return qfn::dflash && l1 == NL; }   // this stage runs it
 
@@ -190,8 +226,8 @@ struct Model {
 
     Model(TensorCache& t, GpuLane* gl, CpuLane* c, int a, int b, int ns) : tc(t), g(gl), cpu(c), l0(a), l1(b), nslot(ns) {}
 
-    static int gdn_before(int l) { return l - l / 4; }   // GDN layers below layer l
-    static int att_before(int l) { return l / 4; }       // attention layers below layer l
+    static int att_before(int l) { return mg ? l : l / 4; }       // attention layers below layer l
+    static int gdn_before(int l) { return l - att_before(l); }   // GDN layers below layer l
     int sbytes() const { return sfmt ? 2 : 4; }          // bytes of a GDN state element
 
     // ---- setup
@@ -260,8 +296,10 @@ struct Model {
             dvmap = (int*)dv(dvoc.size(), "MTP draft head");
         }
 
-        if (df_on())
-            df.state_buffers(dv, n2);
+        if (df_on()) {
+            df.on([&](auto& d) { d.state_buffers(dv, n2); });
+            df.share(mg ? df.b.ring : df.a.ring);
+        }
     }
 
     // wave 0's sequence state
@@ -285,7 +323,7 @@ struct Model {
         embT = w0.embT;
         einv = w0.einv;
         trash = w0.trash;
-        df.ring = w0.df.ring;
+        df.share(w0.df.ring);
     }
 
     // what state_buffers allocates (with each allocation's alignment), and 1 MiB
@@ -341,7 +379,7 @@ struct Model {
         act.m = dv(T2 * aw / 16, "workspace: act.m");
         md = (Meta*)dv(sizeof(Meta) / 4, "workspace: md");
         if (qfn::dflash)
-            df.buffers(dv, l1 == NL);
+            df.on([&](auto& d) { d.buffers(dv, l1 == NL); });
         if (has_mtp) {
             xm = dv(T2 * D, "MTP workspace: xm");
             cat = dv(T2 * 2 * D, "MTP workspace: cat");
@@ -379,15 +417,25 @@ struct Model {
     // workspace from vram; the sequence state (KV cache included) from sspace, or shared with wave 0's Model
     void init(Space* vram, Space* sspace, Space* pinned, const Model* share) {
         auto& m = tc.model;
-        eps = (float)m.hpf("qwen35.attention.layer_norm_rms_epsilon");
-        rope_base = (float)m.hpf("qwen35.rope.freq_base");
+        const string arch = mg ? "muse-glimmer." : "qwen35.";
+        eps = (float)m.hpf(arch + "attention.layer_norm_rms_epsilon");
+        rope_base = (float)m.hpf(arch + "rope.freq_base");
+        if (mg) {
+            logit_scale = (float)m.hpf("muse-glimmer.logit_scale");
+            softcap = (float)m.hpf("muse-glimmer.final_logit_softcapping");
+        }
 
         // the stage's weights
         for (int l = l0; l < l1; l++) {
             const string b = "blk." + to_string(l) + ".";
             Layer& lw = L[l];
             lw.attn_norm = w(b + "attn_norm.weight");
-            lw.ffn_norm = w(b + "post_attention_norm.weight");
+            lw.ffn_norm = w(b + (mg ? "ffn_norm.weight" : "post_attention_norm.weight"));
+            if (mg) {
+                lw.gate = w(b + "attn_gate.weight");
+                lw.post_mix = w(b + "post_attention_norm.weight");
+                lw.post_ffn = w(b + "post_ffw_norm.weight");
+            }
             lw.ffn_gate = w(b + "ffn_gate.weight");
             lw.ffn_up = w(b + "ffn_up.weight");
             lw.ffn_down = w(b + "ffn_down.weight");
@@ -447,7 +495,7 @@ struct Model {
         }
 
         if (qfn::dflash)
-            df.init(*this, l1 == NL);
+            df.on([&](auto& d) { d.init(*this, l1 == NL); });
 
         // device buffers
         buffers(qfn::Model::space_dv(vram));
@@ -504,7 +552,7 @@ struct Model {
         }
 
         if (df_on())
-            df.staging(hp, l0 == 0);
+            df.on([&](auto& d) { d.staging(hp, l0 == 0); });
     }
 
     // zero a slot's recurrent state
@@ -561,7 +609,7 @@ struct Model {
             run(NL + 1, T, st, [&](cudaStream_t q) { head_cand(T, q); });
         }
         if (l1 == NL && df_on())
-            df.prepare_graphs(*this, T, NL + 2, st);
+            df.on([&](auto& d) { d.prepare_graphs(*this, T, NL + 2, st); });
         if (l1 == NL && has_mtp) {
             mtp_rows = T;
             for (mtp_levels = depth; mtp_levels >= 1; mtp_levels = mtp_levels > 1 ? 1 : 0)   // with the chain, without
@@ -632,9 +680,26 @@ struct Model {
     void layer(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
         if (qfn::dflash)
-            df.tap(X, l, T, st);
+            df.on([&](auto& d) { d.tap(X, l, T, st); });
         op_rms(X, D, H, D, (const float*)lw.attn_norm.p, 1, T, D, eps, st);
-        if (attn(l)) {
+        if (mg) {
+            const size_t ko = (size_t)(att_before(l) - att_before(l0)) * npage * sKV * kv_bytes(kvt);
+            void* Kl = (uint8_t*)Kc + ko;
+            void* Vl = (uint8_t*)Vc + ko;
+            float* gt = qg + (size_t)(TMAX + 2) * AH * AD;   // the gate's rows, after q's
+            gemm({ { &lw.q, qg }, { &lw.k, kk }, { &lw.v, vv }, { &lw.gate, gt } }, H, T, st);
+            op_rms(qg, AD, q, AD, (const float*)lw.q_norm.p, 1, T * AH, AD, eps, st);
+            op_rms(kk, AD, kk, AD, (const float*)lw.k_norm.p, 1, T * AKV, AD, eps, st);
+            if (!global(l)) {
+                op_rope_pairs(q, T * AH, AD, AH, AD, rope_base, md, st);
+                op_rope_pairs(kk, T * AKV, AD, AKV, AD, rope_base, md, st);
+            }
+            op_kv_append(kk, vv, Kl, Vl, sKV, kvt, AKV, T, md, st, AD);
+            op_attn(q, Kl, Vl, sKV, kvt, AH, AKV, gt, att, T, hm->nseg, CTX, md, nullptr, st, att_tmp, nullptr, AD, global(l) ? 0 : WIN, AD);
+            gemm(lw.o, att, y, T, st);
+            op_edit(y, D, lw.mix_edit, T, D, st);   // (its edits are of the output before the post norm)
+            op_rms(y, D, y, D, (const float*)lw.post_mix.p, 1, T, D, 1e-8f, st);
+        } else if (attn(l)) {
             const size_t ko = (size_t)(att_before(l) - att_before(l0)) * npage * sKV * kv_bytes(kvt);
             void* Kl = (uint8_t*)Kc + ko;
             void* Vl = (uint8_t*)Vc + ko;
@@ -660,13 +725,17 @@ struct Model {
             gemm(lw.ssm_out, yb, y, T, st);
         }
 
-        op_add_edit(X, y, lw.mix_edit, T, D, st);
+        op_add_edit(X, y, mg ? Edit{} : lw.mix_edit, T, D, st);
 
         op_rms(X, D, H, D, (const float*)lw.ffn_norm.p, 1, T, D, eps, st);
         gemm({ { &lw.ffn_gate, fg }, { &lw.ffn_up, fu } }, H, T, st);
         op_swiglu(fg, fu, (size_t)T * FF, st);
         gemm(lw.ffn_down, fg, y, T, st);
-        op_add_edit(X, y, lw.ffn_edit, T, D, st);
+        if (mg) {
+            op_edit(y, D, lw.ffn_edit, T, D, st);
+            op_rms(y, D, y, D, (const float*)lw.post_ffn.p, 1, T, D, 1e-8f, st);
+        }
+        op_add_edit(X, y, mg ? Edit{} : lw.ffn_edit, T, D, st);
     }
 
     // the lm head over the step's logit rows (md->lrow)
@@ -674,6 +743,8 @@ struct Model {
         op_gather_rows(X, D, nlog, Xg, md, st);
         op_rms(Xg, D, Xg, D, (const float*)out_norm.p, 1, nlog, D, eps, st);
         gemm(out, Xg, logits, nlog, st);
+        if (softcap > 0)
+            op_softcap(logits, (size_t)nlog * NV, logit_scale, softcap, st);
     }
 
     // the head, then each row's sampling candidates
@@ -775,14 +846,28 @@ struct Model {
         for (int j = 0; j < k; j++)
             for (int i = 0; i < D; i++)
                 x[i] -= d[j] * embd_edit[j * D + i];
+        if (mg)
+            norm_row(x);
+    }
+
+    // Muse Glimmer's input rows: RMS-normed without a weight
+    void norm_row(float* x) const {
+        double ss = 0;
+        for (int i = 0; i < D; i++)
+            ss += (double)x[i] * x[i];
+        const float r = (float)(1 / sqrt(ss / D + eps));
+        for (int i = 0; i < D; i++)
+            x[i] *= r;
     }
 
     // the step's token rows t0 .. t1 - 1 into hX (an image's embedding in place of its pad token)
     void embed(const int* tok, const float* const* img, int t0, int t1) {
         for (int i = t0; i < t1; i++) {
-            if (img[i])
+            if (img[i]) {
                 memcpy(hX + (size_t)i * D, img[i], (size_t)D * 4);
-            else
+                if (mg)
+                    norm_row(hX + (size_t)i * D);
+            } else
                 embed_row(tok[i], hX + (size_t)i * D);
         }
     }
@@ -1083,7 +1168,7 @@ struct Pipe {
                 if (g.acc >= 2)
                     g.out2 = g.outs[1];
                 if (h->df_on() && g.cbin < 0)
-                    h->df.stood(g);
+                    h->df.on([&](auto& d) { d.stood(g); });
             } else {
                 g.out = draw(g.nlog - 1, 0);
             }
@@ -1232,7 +1317,8 @@ inline void shape(const Shape& s) {
     D = s.width;
     FF = s.ffn;
     NL = s.layers;
-    NATT = NL / 4;
+    NATT = mg ? NL : NL / 4;
+    AD = mg ? 128 : 256;
     NGDN = NL - NATT;
     GV = s.gdn_v_heads;
     QKV = 2 * GK * GD + GV * GD;
@@ -1244,6 +1330,7 @@ inline void shape(const Shape& s) {
     Model::SW = GV * GD * GD;
     Model::CW = 3 * QKV;
     Model::KVW = AKV * AD;
+    Model::Df::RB = mg ? dfl::Mg::RB : dfl::D27::RB;
 }
 
 }   // namespace dn

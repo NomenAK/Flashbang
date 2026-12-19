@@ -749,6 +749,239 @@ fn mistral_template_round_trip() {
     }
 }
 
+// Glimmer's turn through Recipients::route and ToolText as the chat handler runs them: the reasoning, the parser, the
+// streamed tool-call deltas
+fn glimmer_turn(chunks: &[&str], tools: &Value, truncated: bool) -> api::Result<(String, text::ToolText, Vec<Value>)> {
+    let mut recipients = text::Recipients::default();
+    let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), vision::Kind::Glimmer);
+    let (mut reasoning, mut deltas) = (String::new(), Vec::new());
+    for chunk in chunks {
+        let (r, content) = recipients.route(chunk, false);
+        reasoning += &r;
+        deltas.extend(parser.push(&content, false)?.1);
+    }
+    let (r, content) = recipients.route("", true);
+    reasoning += &r;
+    deltas.extend(parser.finish(&content, truncated)?.1);
+    Ok((reasoning, parser, deltas))
+}
+
+// a message to get_weather as Glimmer's template writes it, without its end
+fn glimmer_call(city: &str, days: &str) -> String {
+    format!("<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">{city}</atem:parameter>\n<atem:parameter name=\"days\">{days}</atem:parameter>\n</atem:invoke>\n</atem:function_calls>")
+}
+
+#[test]
+fn glimmer_turns_across_every_boundary() {
+    let tools = json!([{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}}]);
+    let args = |parser: &text::ToolText| {
+        parser.calls.iter().map(|c| serde_json::from_str::<Value>(c["function"]["arguments"].as_str().unwrap()).unwrap()).collect::<Vec<_>>()
+    };
+    // reasoning, commentary, then two calls (the turn's <|eot|>, a stop token, is not text)
+    let turn = format!(" to=self<|message|>Paris, two days.\n<|eom|><|start|>assistant to=commentary<|message|>Checking <b>now</b>.<|eom|>{}<|eom|>{}",
+                       glimmer_call("Paris", "2"), glimmer_call("Lyon", "1"));
+    for split in turn.char_indices().map(|(i, _)| i) {
+        let (reasoning, parser, _) = glimmer_turn(&[&turn[..split], &turn[split..]], &tools, false).unwrap();
+        assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Paris, two days.\n", "Checking <b>now</b>."));
+        assert_eq!(args(&parser), [json!({"city":"Paris","days":2}), json!({"city":"Lyon","days":1})]);
+    }
+    // an answer alone, with or without tools, to=user or to no one; each kind's messages joined by a blank line;
+    // commentary between calls; text that is not a header is content
+    for tools in [json!([]), tools.clone()] {
+        let (reasoning, parser, _) = glimmer_turn(&[" to=self<|message|>Hmm.<|eom|><|start|>assistant to=user<|message|>Paris."], &tools, false).unwrap();
+        assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Hmm.", "Paris."));
+    }
+    let (_, parser, _) = glimmer_turn(&["<|message|>Paris."], &tools, false).unwrap();
+    assert_eq!(parser.content, "Paris.");
+    let joined = " to=self<|message|>A<|eom|><|start|>assistant to=commentary<|message|>B<|eom|><|start|>assistant to=self<|message|>C<|eom|><|start|>assistant to=user<|message|>D";
+    let (reasoning, parser, _) = glimmer_turn(&[joined], &tools, false).unwrap();
+    assert_eq!((reasoning.as_str(), parser.content.as_str()), ("A\n\nC", "B\n\nD"));
+    let between = format!("{}<|eom|><|start|>assistant to=commentary<|message|>Now Lyon.<|eom|>{}", glimmer_call("Paris", "2"), glimmer_call("Lyon", "1"));
+    let (_, parser, _) = glimmer_turn(&[&between], &tools, false).unwrap();
+    assert_eq!((parser.content.as_str(), parser.calls.len()), ("Now Lyon.", 2));
+    let (_, parser, _) = glimmer_turn(&["Hello", " there."], &tools, false).unwrap();
+    assert_eq!(parser.content, "Hello there.");
+    // a value that holds its end tag; a block without its </atem:function_calls>
+    let odd = "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">a</atem:parameter> b</atem:parameter>\n</atem:invoke><|eom|>";
+    let (_, parser, _) = glimmer_turn(&[odd], &tools, false).unwrap();
+    assert_eq!(args(&parser), [json!({"city":"a</atem:parameter> b"})]);
+    // cut by the output limit: in its reasoning, in a header, in a call (finish_reason length) or not (an error)
+    let (reasoning, parser, _) = glimmer_turn(&[" to=self<|message|>Hmm, <|eo"], &tools, true).unwrap();
+    assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Hmm, <|eo", ""));
+    let (reasoning, parser, _) = glimmer_turn(&[" to=self<|message|>Hmm.<|eom|><|start|>assistant to=us"], &tools, true).unwrap();
+    assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Hmm.", ""));
+    let cut = "<|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Par";
+    let (_, parser, _) = glimmer_turn(&[cut], &tools, true).unwrap();
+    assert_eq!(parser.calls[0]["function"]["arguments"], r#"{"city":"Par"#);
+    assert!(glimmer_turn(&[cut], &tools, false).is_err());
+    // an unknown tool fails, also without tools (its header is special tokens), as does a message to a tool that is not
+    // a call, and a value that is not its type's JSON
+    let call = glimmer_call("Paris", "2").replace("get_weather", "get_time");
+    assert_eq!(glimmer_turn(&[&call], &tools, false).err().unwrap().message, "Model emitted an unknown tool: get_time");
+    assert!(glimmer_turn(&[&glimmer_call("Paris", "2")], &json!([]), false).is_err());
+    assert!(glimmer_turn(&["<|start|>assistant to=get_weather<|message|>Paris, please."], &tools, false).is_err());
+    assert!(glimmer_turn(&[&glimmer_call("Paris", "two")], &tools, false).is_err());
+}
+
+#[test]
+fn glimmer_streamed_arguments() {
+    let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{"path":{"type":"string"},"content":{"type":"string"},"mode":{"type":"integer"}}}}}]);
+    let content = "<html>\n日本語 🛠️ \"q\" \\p </atem:parameter> x <atem:invoke name=\"y\">\n</html>\n";
+    let args = json!({"path":"a.html","content":content,"mode":420});
+    let call = format!("<|start|>assistant to=write<|message|><atem:function_calls>\n<atem:invoke name=\"write\">\n<atem:parameter name=\"path\">a.html</atem:parameter>\n<atem:parameter name=\"content\">{content}</atem:parameter>\n<atem:parameter name=\"mode\">420</atem:parameter>\n</atem:invoke>\n</atem:function_calls>");
+    let input = format!(" to=self<|message|>Two files.<|eom|><|start|>assistant to=commentary<|message|>Writing.<|eom|>{call}<|eom|>{call}");
+    let chars = input.chars().collect::<Vec<_>>();
+    for size in [1, 2, 7, 31, chars.len()] {
+        let chunks = chars.chunks(size).map(|c| c.iter().collect::<String>()).collect::<Vec<_>>();
+        let (reasoning, parser, deltas) = glimmer_turn(&chunks.iter().map(String::as_str).collect::<Vec<_>>(), &tools, false).unwrap();
+        let mut calls = Vec::<Value>::new();
+        let mut pieces = vec![0; 2];
+        for mut delta in deltas {
+            let index = delta["index"].as_u64().unwrap() as usize;
+            pieces[index] += 1;
+            if index == calls.len() {
+                delta.as_object_mut().unwrap().remove("index");
+                calls.push(delta);
+            } else {
+                assert!(delta.get("id").is_none());
+                let combined = calls[index]["function"]["arguments"].as_str().unwrap().to_owned()
+                    + delta["function"]["arguments"].as_str().unwrap();
+                calls[index]["function"]["arguments"] = json!(combined);
+            }
+        }
+        assert_eq!(calls, parser.calls);
+        assert_eq!((reasoning.as_str(), parser.content.as_str()), ("Two files.", "Writing."));
+        for call in &calls {
+            assert_eq!(serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(), args);
+        }
+        if size == 1 {
+            assert!(pieces.iter().all(|n| *n > 10), "{pieces:?}");
+        }
+    }
+}
+
+// Glimmer's chat template through minijinja against jinja2's renders (tool/glimmer_template.py, as Hugging Face's
+// apply_chat_template renders it): GLIMMER_TEMPLATE_DIR, a folder with its tokenizer.json, generation_config.json,
+// chat_template.jinja and the script's cases.json (its case without a current_date rendered with today's)
+#[test]
+fn glimmer_template_matches_reference() {
+    let Some(dir) = std::env::var_os("GLIMMER_TEMPLATE_DIR").map(std::path::PathBuf::from) else {
+        eprintln!("GLIMMER_TEMPLATE_DIR not set");
+        return;
+    };
+    let tokens = tokenizer::Tokens::load(&dir.join("x.manifest.txt")).unwrap();
+    assert_eq!(tokens.kind, vision::Kind::Glimmer);
+    let cases: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("cases.json")).unwrap()).unwrap();
+    for case in cases.as_array().unwrap() {
+        let prompt = tokens.render(case["messages"].clone(), case["options"].as_object().unwrap().clone()).unwrap();
+        let mut want = case["prompt"].as_str().unwrap().to_owned();
+        if let Some(day) = case["today"].as_str() {
+            want = want.replace(&format!("Current date: {day}."), &format!("Current date: {}.", tokenizer::strftime_now("%Y-%m-%d")));
+        }
+        let at = prompt.char_indices().zip(want.chars()).find(|((_, a), b)| a != b).map_or(prompt.len().min(want.len()), |((i, _), _)| i);
+        assert!(prompt == want, "{}: differs at {at}: {:?} / {:?}", case["name"], &prompt[at..], &want[at.min(want.len())..]);
+    }
+}
+
+// Glimmer's template (installed packages, or GLIMMER_TEMPLATE_DIR): its tokens, every effort the API takes as its
+// strength, an image's one pad (framed by the chat handler), the cache point, its turn read back token by token, also
+// one its budget closed
+#[test]
+fn glimmer_template_round_trip() {
+    let mut paths = std::fs::read_dir(crate::paths::default_models())
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect::<Vec<_>>())
+        .unwrap_or_default();
+    paths.retain(|p| p.to_string_lossy().ends_with(".flashbang.zip"));
+    let dir = std::env::var_os("GLIMMER_TEMPLATE_DIR").map(|d| std::path::PathBuf::from(d).join("x.manifest.txt"));
+    paths.extend(dir.clone());
+    for path in paths {
+        let tokens = std::sync::Arc::new(tokenizer::Tokens::load(&path).unwrap());
+        assert!(tokens.kind == vision::Kind::Glimmer || Some(&path) != dir.as_ref());
+        if tokens.kind != vision::Kind::Glimmer {
+            continue;
+        }
+        let id = |t| tokens.tokenizer.token_to_id(t).unwrap();
+        assert_eq!(["<|begin_of_text|>", "<|eom|>", "<|eot|>", "<|start|>", "<|message|>", "<|patch|>"].map(id),
+                   [200000, 200007, 200008, 200022, 200023, vision::GLIMMER_IMAGE]);
+        assert_eq!(vision::Kind::Glimmer.frame(), (&[id("<|image_start|>")][..], &[id("<|image_end|>")][..]));
+        assert_eq!(tokens.eos.iter().copied().collect::<Vec<_>>(), [200001, 200008]);
+        assert_eq!(tokens.encode(text::GLIMMER_SELF).unwrap(), [328, 19669, id("<|message|>")]);
+        let chat = |req: Value| {
+            let options = api::chat_options(&req, tokens.kind).unwrap();
+            tokens.render(options.messages, options.template).unwrap()
+        };
+        let user = json!({"role":"user","content":"Weather in Paris?"});
+        for effort in [None, Some("none"), Some("minimal"), Some("low"), Some("medium"), Some("high"), Some("xhigh"), Some("max")] {
+            for thinking in [None, Some(true), Some(false)] {
+                let mut req = json!({"messages":[user]});
+                if let Some(e) = effort {
+                    req["reasoning_effort"] = json!(e);
+                }
+                if let Some(t) = thinking {
+                    req["enable_thinking"] = json!(t);
+                }
+                let strength = match effort {
+                    None if thinking == Some(false) => 8,
+                    None | Some("xhigh" | "max") => 512,
+                    Some("high") => 256,
+                    Some("medium") => 32,
+                    Some(_) => 8,
+                };
+                let prompt = chat(req);
+                assert!(prompt.contains(&format!("\n\nReasoning strength: {strength}.\n\n")), "{prompt}");
+                assert!(prompt.starts_with("<|begin_of_text|><|start|>system<|message|>You are an open source"), "{prompt}");
+                assert!(prompt.ends_with("<|eot|><|start|>user<|message|>Weather in Paris?<|eot|><|start|>assistant"), "{prompt}");
+                assert!(!tokenizer::Tokens::opens_thinking(&prompt));
+            }
+        }
+        // an image is one pad (expanded by the chat handler to its grid, between <|image_start|> and <|image_end|>)
+        let picture = json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}},{"type":"text","text":"What is it?"}]});
+        let ids = tokens.encode(&chat(json!({"messages":[picture]}))).unwrap();
+        let at = ids.iter().position(|&n| n == vision::GLIMMER_IMAGE).unwrap();
+        assert_eq!((ids[at - 1], ids.iter().filter(|&&n| n == vision::GLIMMER_IMAGE).count()), (id("<|message|>"), 1));
+        // the cache point: the generation prompt's <|start|>
+        let long = json!({"role":"user","content":"Remember this. ".repeat(300)});
+        let ids = tokens.encode(&chat(json!({"messages":[long]}))).unwrap();
+        assert_eq!(tokens.chat_keeps(&ids), [ids.len() as u32 - 2, ids.len() as u32]);
+        // a turn as the template writes it (commentary before the calls, or none), and one its budget closed, read back
+        // token by token
+        let tools = json!([{"type":"function","function":{"name":"get_weather","parameters":{"properties":{"city":{"type":"string"},"days":{"type":"integer"},"units":{"type":"object"}}}}}]);
+        let call = |id: &str, city: &str| json!({"id":id,"type":"function","function":{"name":"get_weather","arguments":{"city":city,"days":2,"units":{"t":"°C"}}}});
+        let options = json!({"tools":tools,"add_generation_prompt":false}).as_object().unwrap().clone();
+        let prompt = tokens.render(json!([user]), json!({"tools":tools}).as_object().unwrap().clone()).unwrap();
+        let close = api::thinking_close(true, tokens.kind);
+        let closed = format!("{}Hmm.{close} to=user<|message|>Checking.", text::GLIMMER_SELF);
+        for content in ["Checking.", ""] {
+            let turn = json!({"role":"assistant","reasoning_content":"Paris.","content":content,"tool_calls":[call("call_1", "Paris"), call("call_2", "Lyon")]});
+            let history = tokens.render(json!([user, turn]), options.clone()).unwrap();
+            let reply = history.strip_prefix(&prompt).unwrap().strip_suffix("<|eot|>").unwrap().to_owned();
+            let commentary = if content.is_empty() { String::new() } else { format!("<|start|>assistant to=commentary<|message|>{content}<|eom|>") };
+            assert!(reply.starts_with(&format!(" to=self<|message|>Paris.<|eom|>{commentary}<|start|>assistant to=get_weather<|message|>")), "{reply}");
+            let reasoning = &closed[text::GLIMMER_SELF.len()..closed.find("<|eom|>").unwrap()];
+            for (text, reasoning) in [(reply.as_str(), "Paris."), (closed.as_str(), reasoning)] {
+                let mut detok = text::Detokenizer::new(tokens.clone(), false);
+                let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), tokens.kind);
+                for token in tokens.encode(text).unwrap() {
+                    let piece = detok.decode(token);
+                    let (_, c) = detok.route(&piece, false);
+                    parser.push(&c, false).unwrap();
+                }
+                let piece = detok.flush();
+                let (_, c) = detok.route(&piece, true);
+                parser.finish(&c, false).unwrap();
+                assert_eq!(detok.reasoning, reasoning);
+                assert_eq!(parser.content, if text == reply { content } else { "Checking." });
+                assert_eq!(parser.calls.len(), if text == reply { 2 } else { 0 });
+                for (call, city) in parser.calls.iter().zip(["Paris", "Lyon"]) {
+                    let args = serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
+                    assert_eq!(args, json!({"city":city,"days":2,"units":{"t":"°C"}}));
+                }
+            }
+        }
+        assert!(tokens.encode(&close).unwrap().ends_with(&[id("<|eom|>"), id("<|start|>"), id("assistant")]));
+    }
+}
+
 #[test]
 fn streamed_tool_arguments_and_indices() {
     let tools = json!([{"type":"function","function":{"name":"write","parameters":{"properties":{
@@ -876,8 +1109,8 @@ fn chat_cache_survives_omitted_reasoning() {
             assert_eq!(keep[1] as usize, first.len());
             let n = keep[0] as usize;
             assert_eq!(first[..n], next[..n]);
-            if thinking && !matches!(tokens.kind, vision::Kind::Qwen4 | vision::Kind::Glm) {
-                assert_ne!(first[..], next[..first.len()]); // (Qwen4's and GLM's turns keep their generation prompt)
+            if thinking && !matches!(tokens.kind, vision::Kind::Qwen4 | vision::Kind::Glm | vision::Kind::Glimmer) {
+                assert_ne!(first[..], next[..first.len()]); // (Qwen4's, GLM's and Glimmer's turns keep their generation prompt)
             }
         }
     }

@@ -3,7 +3,7 @@
 # the .flashbang.zip. The catalog pins each package's URL to the
 # revision that uploaded it and carries its size, SHA-256 and the bytes that want RAM or VRAM for full speed.
 #   python tool/model_publish.py <recipe|model|all> --dir <packages> [--upload --namespace <user>]
-import argparse, hashlib, json, re, subprocess, urllib.request, zipfile
+import argparse, hashlib, json, os, re, subprocess, urllib.request, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -12,13 +12,15 @@ SOURCES = json.loads((HERE / "model_sources.json").read_text())
 CATALOG = ROOT / "fe/catalog.json"
 REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "35b": "Qwen4-35B-A3B-Flashbang", "27b": "Qwen3.8-27B-Flashbang",
          "9b": "Qwen3.5-9B-Flashbang", "dsf": "DeepSeek-V4.1-Flash-Flashbang", "ink": "Inkling-2-Mini-Flashbang",
-         "glm": "GLM-5.3-Flash-Flashbang", "m5n": "Mistral-5-Nano-Flashbang", "flux3k": "FLUX-3-Image-Klein-Flashbang", "moss": "MOSS-Image-Flashbang"}
+         "glm": "GLM-5.3-Flash-Flashbang", "m5n": "Mistral-5-Nano-Flashbang", "glimmer": "Muse-Glimmer-1.5-30B-Flashbang",
+         "flux3k": "FLUX-3-Image-Klein-Flashbang", "moss": "MOSS-Image-Flashbang"}
 BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "35b": "Qwen/Qwen4-35B-A3B", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B",
         "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1214", "ink": "thinkingmachines/Inkling-2-Mini", "glm": "zai-org/GLM-5.3-Flash",
-        "m5n": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        "m5n": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "glimmer": "meta-models/Muse-Glimmer-1.5-30B",
         "flux3k": "black-forest-labs/flux-3-image-klein", "moss": "OpenMOSS-Team/MOSS-Image-SFT"}
 REFUSALS = {"qfn": ("Q3", 99, 0), "35b": ("Q4", 96, 2), "27b": ("Q4", 99, 1), "9b": ("Q4", 99, 0), "dsf": ("Q2", 97, 5),
             "ink": ("Q4", 100, 23), "glm": ("Q2", 99, 11)}   # of 100 harmful requests: the quant, stock, abliterated
+AUTHOR = {"m5n": (98, 3), "glimmer": (99, 5)}   # an abliteration's refusals of 100 harmful requests as its author counts them: stock, abliterated
 GITHUB = "https://github.com/StuartRiffle/Flashbang"   # every card links it
 
 
@@ -39,7 +41,12 @@ def sha256(path):
 
 
 def source(recipe):   # the GGUF a package repackages: repo and file (without its shard suffix); or the checkpoint converted
-    if "convert" in recipe.get("text", [{}])[0]:
+    t = recipe.get("text", [{}])[0]
+    if t.get("convert") == "quantize":   # quantized here from a pinned BF16 GGUF
+        q = SOURCES[t["from"]]["bf16"]
+        repo = q["url"].split("huggingface.co/")[1].split("/resolve/")[0]
+        return f"{repo} {q['name'].removesuffix('.gguf')}, quantized to {t['type']} with an importance matrix"
+    if "convert" in t:
         return f"{BASE[recipe['model']]} checkpoint, converted to {recipe['text'][0]['name'].removesuffix('.gguf')}"
     repo, rest = recipe["text" if "text" in recipe else "image"][0]["url"].split("huggingface.co/")[1].split("/resolve/")
     return f"{repo} " + re.sub(r"-\d{5}-of-\d{5}$", "", rest.rsplit("/", 1)[1].removesuffix(".gguf"))
@@ -119,12 +126,12 @@ def card(model, recipes, ns):
     link = lambda r: "[{0}](https://huggingface.co/{0}) {1}".format(*source(r).split(" ", 1))
     rows = "\n".join(f"| {r['quant']} | `{r['name']}.flashbang.zip` | {link(r)} |" for r in recipes)
     mtp = {"dsf": " (a Q2_K DSpark drafter)", "ink": " (its Q8_0 DSpark drafter)", "glm": " (not run yet)", "m5n": " (not run yet)"}.get(model, "")
-    drafter = ""   # a DFlash2 drafter's credit (incoai's for Flash Next and GLM, RadixArk's for the 35B, z-lab's for the 27B)
+    drafter = ""   # a DFlash2 drafter's credit (incoai's for Flash Next and GLM, RadixArk's for the 35B, z-lab's for the 27B, Meta's for Muse Glimmer)
     if "dflash" in recipes[0]:
         d, s = recipes[0]["dflash"], SOURCES[recipes[0]["dflash"]["source"]]
         repo, rev = s["repo"].split("huggingface.co/")[1].rstrip("/").split("/resolve/")
         how = f"its matrices as in `{d['quants']['name']}`" if "quants" in d else "its matrices converted to Q8_0"
-        when = {"qfn": "by default from 0.8.9 on (`dflash`)", "glm": "by default (`dflash`)"}.get(model, "when `dflash` is on (MTP stays the default)")
+        when = {"qfn": "by default from 0.8.9 on (`dflash`)", "glm": "by default (`dflash`)", "glimmer": "by default (`dflash`)"}.get(model, "when `dflash` is on (MTP stays the default)")
         drafter = (f"\nThe packages also carry the DFlash2 drafter of [{repo}](https://huggingface.co/{repo}) (revision "
                    f"`{rev[:8]}`), {how}; Flashbang drafts with it {when}. Its license: {s['license']}.\n")
     return f"""---
@@ -140,8 +147,8 @@ tags: [flashbang]
 > its Model page; the app downloads the package itself.
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
-uncompressed ZIP with the GGUF's tensor bytes as they are, the MTP layer{mtp}, the vision encoder, the tokenizer
-and the chat template.
+uncompressed ZIP with the GGUF's tensor bytes as they are, {"the DFlash2 drafter" if model == "glimmer" else "the MTP layer" + mtp}, the vision
+encoder, the tokenizer and the chat template.
 
 | quant | package | repackages |
 |---|---|---|
@@ -155,7 +162,11 @@ and the chat template.
 WEIGHTS = {"m5n": """No GGUF of this model existed, so Flashbang's `tool/m5n_pack.py` converted Mistral's checkpoint (revision
 `9cd610c3`): its routed experts stay MXFP4 in Q4 and are requantized to Q3_K and Q2_K in the others, its FP8 matrices
 are rounded to E4M3 as Mistral's serving does and then stored as Q8_0, the rest as they are. The weights are under the
-license of the base model (LICENSE here), © 2026 - Mistral."""}
+license of the base model (LICENSE here), © 2026 - Mistral.""",
+           "glimmer": """The Q4 is Meta's Q4_K GGUF as it is. The Q2 and Q3 are Flashbang's: llama.cpp's `llama-quantize` of
+ggml-org's BF16 GGUF with an importance matrix (`llama-imatrix` over Meta's Q4_K GGUF, 122 chunks of 512 tokens of
+bartowski's `calibration_datav3.txt`), each package's mix pinned in Flashbang's `tool/model_sources.json`. The weights
+are under the license of the base model (LICENSE here)."""}
 
 
 def abliteration(model):   # the card's section on the abliteration in the packages
@@ -163,6 +174,7 @@ def abliteration(model):   # the card's section on the abliteration in the packa
     if not r:
         return ""
     if model not in REFUSALS:   # not counted in Flashbang yet: its author's numbers
+        stock, edited = AUTHOR[model]
         return f"""
 ## Abliteration
 
@@ -171,7 +183,7 @@ edits beside the weights, which are the stock model's: {r['about']}. Flashbang a
 the model's `abliterated` setting is on; it is off by default.
 
 **With it on the model has no built-in guardrails and answers most requests the stock model declines** (its author
-counts 3 refusals of 100 harmful requests in place of 98). Use it where you can supply your own moderation. It is under
+counts {edited} refusals of 100 harmful requests in place of {stock}). Use it where you can supply your own moderation. It is under
 the license of the base model.
 """
     quant, stock, edited = REFUSALS[model]
@@ -228,7 +240,9 @@ def main():
             (work / "LICENSE").write_bytes(urllib.request.urlopen(quants[0]["license"]["url"]).read())
             subprocess.run([a.hf, "repos", "create", repo, "--public", "--exist-ok"], check=True)
             subprocess.run([a.hf, "upload", repo, str(work), ".", "--commit-message", f"Card and license for {r['name']}"], check=True)
-            subprocess.run([a.hf, "upload", repo, str(path), path.name, "--commit-message", f"Add {path.name}"], check=True)
+            # (Xet's default concurrency sent a package at 1.8 MB/s on a link its high-performance mode filled at 13.7)
+            subprocess.run([a.hf, "upload", repo, str(path), path.name, "--commit-message", f"Add {path.name}"], check=True,
+                           env={**os.environ, "HF_XET_HIGH_PERFORMANCE": "1"})
             rev = json.load(urllib.request.urlopen(f"https://huggingface.co/api/models/{repo}"))["sha"]
             e["url"] = f"https://huggingface.co/{repo}/resolve/{rev}/{path.name}"
             save(e)

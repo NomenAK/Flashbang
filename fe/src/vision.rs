@@ -13,6 +13,8 @@ pub const GLM_IMAGE: u32 = 154854;
 // Mistral 5's [IMG]: an image's whole block ([IMG] x wt [IMG_BREAK]) x ht, the last break [IMG_END], as pads (the encoder's
 // rows replace every one, the breaks' included)
 pub const MISTRAL_IMAGE: u32 = 10;
+// Muse Glimmer's <|patch|>: an image's grid of them, between <|image_start|> and <|image_end|> (Kind::frame)
+pub const GLIMMER_IMAGE: u32 = 200092;
 
 // whose chat format (its replies' reasoning and tool calls) and image plan and pad token a model takes (from its chat
 // template)
@@ -25,6 +27,8 @@ pub enum Kind {
     Glm, // compact reasoning as Qwen4's, <arg_key> / <arg_value> tool calls, efforts low, high and max
     Mistral, // Mistral 5's special tokens: [THINK]reasoning[/THINK] the model opens, [TOOL_CALLS]name[ARGS]{..} calls;
              // efforts low, high and max
+    Glimmer, // Muse Glimmer's ATEM messages to recipients (to=self: reasoning, which the model opens), <atem:invoke>
+             // tool calls; efforts low, medium, high and xhigh
 }
 
 impl Kind {
@@ -35,6 +39,16 @@ impl Kind {
             Kind::Inkling => INKLING_IMAGE,
             Kind::Glm => GLM_IMAGE,
             Kind::Mistral => MISTRAL_IMAGE,
+            Kind::Glimmer => GLIMMER_IMAGE,
+        }
+    }
+
+    // the tokens the chat handler puts before and after an image's pads, where its template writes only the one pad:
+    // Glimmer's <|image_start|> and <|image_end|> (llama.cpp's mtmd, its muse-glimmer-1.5 projector)
+    pub fn frame(self) -> (&'static [u32], &'static [u32]) {
+        match self {
+            Kind::Glimmer => (&[200080], &[200081]),
+            _ => (&[], &[]),
         }
     }
 }
@@ -219,6 +233,43 @@ fn mistral_plan(image: &RgbImage, maximum: usize) -> Picture {
     }
 }
 
+// Muse Glimmer 1.5's plan (transformers' get_aspect_ratio_preserving_size, as llama.cpp's muse_glimmer_grid_size): a
+// grid of 28-pixel tokens (14-pixel patches, 2 x 2 merge) of the image's own aspect, scaled down to maximum tokens (the
+// model's 4096 at most); of the grids with each side rounded down or up that fit, the one whose aspect is nearest the
+// image's (then the larger). The image stretched to it (Pillow's Lanczos, its processor's resample; alpha dropped, as
+// Pillow's convert); its nx x ny pads go between <|image_start|> and <|image_end|> (Kind::frame)
+fn glimmer_plan(image: &RgbImage, maximum: usize) -> Picture {
+    let (w, h) = (image.width() as f64, image.height() as f64);
+    let maximum = maximum.min(4096) as f64;
+    let (mut ny, mut nx) = (h / 28., w / 28.);
+    if ny * nx > maximum {
+        let ratio = nx / ny;
+        ny = (maximum / ratio).sqrt();
+        nx = ny * ratio;
+    }
+    let mut best: Option<(f64, f64, f64)> = None;
+    for a in [ny.floor(), ny.ceil()] {
+        for b in [nx.floor(), nx.ceil()] {
+            let d = (a / b - h / w).abs();
+            if a >= 1. && b >= 1. && a * b <= maximum && best.is_none_or(|(e, y, x)| d < e || (d == e && a * b > y * x)) {
+                best = Some((d, a, b));
+            }
+        }
+    }
+    // (none fits a very long image: its sides rounded, then cut to fit)
+    let (_, ny, nx) = best.unwrap_or((0., ny.round().max(1.), nx.round().max(1.)));
+    let ny = ny.min(maximum);
+    let (nx, ny) = (nx.min((maximum / ny).floor()) as u32, ny as u32);
+    Picture {
+        position: 0,
+        nx,
+        ny,
+        w: nx * 28,
+        h: ny * 28,
+        rgb: resample(image, nx * 28, ny * 28, 3., lanczos),
+    }
+}
+
 // a transparent image over white (Pillow's blend, as mistral-common and vLLM convert one)
 fn over_white(image: &image::RgbaImage) -> RgbImage {
     RgbImage::from_fn(image.width(), image.height(), |x, y| {
@@ -302,6 +353,7 @@ pub async fn prepare(part: &Value, maximum: usize, kind: Kind) -> Result<Picture
             Kind::Inkling => return Ok(inkling_plan(&image, maximum)),
             Kind::Glm => return Ok(glm_plan(&image, maximum)),
             Kind::Mistral => return Ok(mistral_plan(&image, maximum)),
+            Kind::Glimmer => return Ok(glimmer_plan(&image, maximum)),
             Kind::Qwen | Kind::Qwen4 => {}
         }
         let (w, h) = (w as f64, h as f64);
@@ -341,16 +393,23 @@ fn cubic(mut x: f64) -> f64 {
     }
 }
 
-fn coefficients(input: u32, output: u32) -> Vec<(usize, Vec<i32>)> {
+// Pillow's: sinc(x) sinc(x / 3) within 3
+fn lanczos(x: f64) -> f64 {
+    let sinc = |x: f64| if x == 0. { 1. } else { (x * std::f64::consts::PI).sin() / (x * std::f64::consts::PI) };
+    if (-3. ..3.).contains(&x) { sinc(x) * sinc(x / 3.) } else { 0. }
+}
+
+// a filter's weights (support: its reach in input pixels at scale 1)
+fn coefficients(input: u32, output: u32, support: f64, kernel: fn(f64) -> f64) -> Vec<(usize, Vec<i32>)> {
     let scale = input as f64 / output as f64;
     let filter = scale.max(1.);
     (0..output)
         .map(|x| {
             let center = (x as f64 + 0.5) * scale;
-            let start = ((center - 2. * filter + 0.5) as i64).max(0) as usize;
-            let end = ((center + 2. * filter + 0.5) as u32).min(input) as usize;
+            let start = ((center - support * filter + 0.5) as i64).max(0) as usize;
+            let end = ((center + support * filter + 0.5) as u32).min(input) as usize;
             let weights: Vec<_> = (start..end)
-                .map(|i| cubic((i as f64 - center + 0.5) / filter))
+                .map(|i| kernel((i as f64 - center + 0.5) / filter))
                 .collect();
             let sum: f64 = weights.iter().sum();
             (
@@ -366,9 +425,14 @@ fn coefficients(input: u32, output: u32) -> Vec<(usize, Vec<i32>)> {
 
 // Pillow's RGB bicubic path rounds to 8 bits after each separable pass, with 22-bit coefficients.
 pub fn resize(image: &RgbImage, width: u32, height: u32) -> Vec<u8> {
+    resample(image, width, height, 2., cubic)
+}
+
+// Pillow's 8-bit resampling with a filter (bicubic: support 2, Lanczos: 3)
+fn resample(image: &RgbImage, width: u32, height: u32, support: f64, kernel: fn(f64) -> f64) -> Vec<u8> {
     let mut pixels = image.as_raw().clone();
     if width != image.width() {
-        let weights = coefficients(image.width(), width);
+        let weights = coefficients(image.width(), width, support, kernel);
         let mut horizontal = vec![0; width as usize * image.height() as usize * 3];
         for y in 0..image.height() as usize {
             for (x, (start, weights)) in weights.iter().enumerate() {
@@ -388,7 +452,7 @@ pub fn resize(image: &RgbImage, width: u32, height: u32) -> Vec<u8> {
     }
     if height != image.height() {
         let mut vertical = vec![0; width as usize * height as usize * 3];
-        for (y, (start, weights)) in coefficients(image.height(), height).iter().enumerate() {
+        for (y, (start, weights)) in coefficients(image.height(), height, support, kernel).iter().enumerate() {
             for x in 0..width as usize * 3 {
                 let sum = weights
                     .iter()
@@ -467,6 +531,35 @@ mod tests {
         // a transparent pixel over white, an opaque one as it is
         let rgba = image::RgbaImage::from_fn(2, 1, |x, _| image::Rgba([0, 100, 200, if x == 0 { 0 } else { 255 }]));
         assert_eq!(over_white(&rgba).into_raw(), [255, 255, 255, 0, 100, 200]);
+    }
+
+    // llama.cpp's muse_glimmer_grid_size: grids (nx, ny) and the sizes they make; a very long image cut to fit; then
+    // Pillow's Lanczos resize, byte for byte (FNV-1a of Image.resize's output, with its first pixels)
+    #[test]
+    fn glimmer_plans() {
+        let plan = |w, h, maximum| {
+            let p = glimmer_plan(&RgbImage::new(w, h), maximum);
+            assert_eq!((p.rgb.len(), p.w, p.h), ((p.w * p.h * 3) as usize, p.nx * 28, p.ny * 28));
+            assert!((p.nx * p.ny) as usize <= maximum.min(4096));
+            (p.nx, p.ny)
+        };
+        assert_eq!(plan(640, 480, 4096), (23, 17));
+        assert_eq!(plan(1920, 1080, 4096), (69, 39));
+        assert_eq!(plan(4000, 3000, 4096), (73, 55));
+        assert_eq!(plan(4000, 3000, 16384), (73, 55)); // the model's 4096 at most
+        assert_eq!(plan(4000, 3000, 1024), (36, 27));
+        assert_eq!(plan(1, 1, 4096), (1, 1));
+        assert_eq!(plan(100000, 10, 8), (8, 1));
+        assert_eq!(plan(10, 100000, 8), (1, 8));
+        let pixel = |x: u64, y: u64| [((x * 7 + y * 13) ^ (x * y)) % 256, (x * 31 + y * 3) % 256, (x ^ y) * 5 % 256].map(|v| v as u8);
+        for ((w, h), (nw, nh), hash, first) in [((97, 61), (56, 28), 0x7b2577734525796a_u64, [11, 14, 4, 21, 66, 8]),
+                                                ((40, 30), (84, 56), 0xb31a819a829f0e00, [0, 0, 0, 0, 4, 1]),
+                                                ((300, 17), (112, 28), 0x57c7c2738854427c, [5, 26, 4, 23, 104, 17])] {
+            let image = RgbImage::from_fn(w, h, |x, y| image::Rgb(pixel(x as u64, y as u64)));
+            let out = resample(&image, nw, nh, 3., lanczos);
+            let fnv = out.iter().fold(0xcbf29ce484222325_u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100000001b3));
+            assert_eq!((fnv, &out[..6]), (hash, &first[..]), "{w}x{h}");
+        }
     }
 
     // Mistral's template's tool results in their calls' order, results without a pending call last

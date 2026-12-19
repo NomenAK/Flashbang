@@ -38,7 +38,8 @@ A `ModelInfo` may also carry its own setting defaults (`defaults`: over the engi
 Image models have a list of their own (`kImageModels`, an `ImageInfo` each): section 2.8.
 
 Six architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
-attention; GDN has 16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide. DSF has no recurrent
+attention; GDN has 16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide (DENSE's Muse Glimmer
+variant: attention in every layer, 3 of 4 within a sliding window, heads of 128; 2.2). DSF has no recurrent
 layers: sliding-window plus compressed sparse latent attention in every layer (2.3). INK loops a block of its layers
 three times a token, with window and global attention and short convolutions (2.4). GLM is 3 of 4 layers Kimi Delta
 Attention (KDA) and every 4th sparse latent attention, with hyper-connections (2.5). M5N is 32 of 40 blocks Gated
@@ -48,7 +49,7 @@ of three streams and its routed experts in a 768-wide latent (2.9):
 | arch | code | models | shape |
 |---|---|---|---|
 | `Arch::QFN` (`qwen4exp`) | `rt/qfn.h` | Qwen3.8 Flash Next, Qwen4 35B A3B | compile time: a shape struct per model (`qfn::Flash` in `model/qwen-3.8-flash-next.h`, `qfn::A3B` in `model/qwen-4-35b-a3b.h`) for `qfn::ModelT` / `PipeT` and the shaped ops of `rt/ops.cu` (instantiated for each) |
-| `Arch::DENSE` (`qwen35`) | `rt/dense.h` | Qwen3.8 27B, Qwen3.5 9B | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists |
+| `Arch::DENSE` (`qwen35`, `muse-glimmer`) | `rt/dense.h`, `rt/glimmer_vision.h` | Qwen3.8 27B, Qwen3.5 9B, Muse Glimmer 1.5 | runtime globals in `dn::`, set once by `dn::shape(info->shape)` before any Model exists (`dn::mg`: Muse Glimmer's variant, from its package's metadata) |
 | `Arch::DSF` (`deepseek41`) | `rt/dsf.h`, `rt/dsf.cu`, `rt/dsf_vision.h` | DeepSeek V4.1 Flash | compile time: `model/deepseek-v4.1-flash.h`, namespace `dsf`; the attention layout from the package |
 | `Arch::INK` (`inkling2_loop`) | `rt/ink.h`, `rt/ink.cu`, `rt/ink_vision.h` | Inkling 2 Mini | compile time: `model/inkling-2-mini.h`, namespace `ink` |
 | `Arch::GLM` (`glm5-next`) | `rt/glm.h`, `rt/glm.cu`, `rt/glm_vision.h` | GLM 5.3 Flash | compile time: `model/glm-5.3-flash.h`, namespace `glm` |
@@ -114,7 +115,7 @@ the text manifest (llama.cpp's `graph_mtp`): `R'_c = W_eh [RMSNorm(E[next]; enor
 branch, the same two sublayers with blk.40's weights (its experts, gate and up apart, placed with the dense weights on
 the last GPU while it drafts: `TensorCache::nextn`), the mixer `nextn.hc_head_*`.
 
-DFlash2 (`dflash`, in place of the MTP layer: Flash Next's by default, the 35B's when on or while Residual view is; the 27B's: section 2.2; the package's
+DFlash2 (`dflash`, in place of the MTP layer: Flash Next's by default, the 35B's when on or while Residual view is; the 27B's and Muse Glimmer's: section 2.2; the package's
 `dflash.manifest.txt`, incoai's `Qwen3.8-Flash-Next-DFlash2` and RadixArk's `Qwen4-35B-A3B-Dflash2` as `tool/dflash_pack.py
 --quant q8_0` converts them: their matrices Q8_0, the selector's codebooks bf16; `rt/qfn.h` `Dflash`, `rt/dflash.cu`): 5 layers (heads of 128, RoPE NeoX on all 128
 dims, a window of 2048 positions, plain RMSNorm, eps 1e-6) draft a block of 8 rows a pass. The 35B's are 2048 wide (16 q heads
@@ -177,6 +178,35 @@ The 27B's DFlash2 drafter (`dflash`; z-lab's `Qwen3.8-27B-DFlash2`, its matrices
 selector's codebooks bf16) is section 2.1's with 32 q heads over 8 KV heads, width 5120 and SwiGLU 17408, its taps the
 residual ahead of its target layers, and a block that is not causal: each row attends to all 8. It takes 1.25 GiB on the
 last GPU and a ring of 45 MiB per drafting slot.
+
+Muse Glimmer 1.5 (llama.cpp `muse-glimmer`, `dn::mg`) is the same code with attention in every layer:
+
+```
+x = RMSNorm(E[tok]) (no weight; an image's rows too); per layer:
+    h = RMSNorm(x; attn_norm);  q, k = RMSNorm(W_q h; q_norm), RMSNorm(W_k h; k_norm) per head (32 q heads over 2 KV
+    heads of 128; q_norm holds the qk scale), v = W_v h; rotated (pairs 2i, 2i + 1, base 500000) in the window layers
+    (l % 4 != 3: keys within 2048 positions), not in the global ones (l % 4 == 3)
+    x += RMSNorm(W_o (sigmoid(W_gate h) * attn(q, k, v)); post_attention_norm)   (eps 1e-8)
+    x += RMSNorm(SwiGLU_FFN(RMSNorm(x; ffn_norm)); post_ffw_norm)                (eps 1e-8)
+logits = 20 tanh(0.196 W_out RMSNorm(x; output_norm) / 20)
+```
+
+Its KV pages hold every layer (53 KB a token at f16); a window layer's tile skips the blocks before its window. Positions
+are plain (an image's too: no M-RoPE). It has no MTP layer: its drafter is Meta's DFlash2 (`meta-models/Muse-Glimmer-1.5-30B-assistant`,
+its matrices in the types of Meta's Q4_K drafter GGUF), 2.1's with 32 q heads over 8 KV heads, width 6656 and SwiGLU
+19968, a block that is not causal, trained on blocks of 16 and run on 2.1's 8; 1.74 GiB on the last GPU and a ring of 45
+MiB per drafting slot, on by default (`dflash` auto).
+
+Vision (`rt/glimmer_vision.h`, llama.cpp's muse-glimmer-1.5 projector: Meta's Perception Encoder ViT-G/14 and the
+adapter): 50 blocks of 1536 over 14 x 14 patches (LayerNorm, 16 heads of 96 with a 2-D rotary embedding, a GELU MLP of
+8960; biases; the learned 32 x 32 position embeddings resized bilinearly), blocks 3, 7, .. 47 and 49 over the whole
+image and the rest within windows of 32 x 32 patches, a LayerNorm, a 2 x 2 merge (6144: the config's out_hidden_size)
+and a GELU MLP 6144 -> 4096 -> 4096 -> 6656; f16 weights and activations, an f32 residual. An image is
+`<|image_start|>`, (w / 28) x (h / 28) `<|patch|>` in raster order and `<|image_end|>`, at consecutive positions; its
+rows replace the patches' embeddings before the embedding norm. Against llama.cpp's CPU run of the mmproj made f32 its
+rows are within 0.1 - 2.7% (28 x 28 to 1540 x 868; llama.cpp's own BF16 run 4.7 - 13%); 336 x 224 encodes in 36 ms on
+an RTX 3090, 1540 x 868 in 0.8 s. `vision_q8`: its matrices Q8_0 but those of blocks 0 and 1, whose LayerNorms have
+outlier channels: 2.1 GB instead of 3.85, 4.5 - 18%.
 
 ### 2.3 DSF forward pass (llama.cpp `deepseek41`, DeepSeek's `inference/model.py`)
 
@@ -352,13 +382,14 @@ experts) is packaged but not run.
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4|Q6|Q8>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant; a source with `convert`
 is built instead: M5N's GGUFs from Mistral's pinned checkpoint by `tool/m5n_pack.py`, its tokenizer from the checkpoint's
-`tekken.json` by `tool/m5n_tok.py`, each checked against its pinned SHA-256): `manifest.txt` (one
+`tekken.json` by `tool/m5n_tok.py`, Muse Glimmer's Q2 and Q3 by llama.cpp's `llama-quantize` (`FLASHBANG_LLAMA`) from a pinned
+BF16 GGUF with a pinned importance matrix (`glimmer_quant`), each checked against its pinned SHA-256): `manifest.txt` (one
 line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries (a tensor over 4 GiB in entries
 of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners flag members over 10 GB; `--split-parts`
 rewrites an older package so), `mtp.manifest.txt` (Flash
-Next; DSF's DSpark drafter with its tensors under `mtp.`; M5N's MTP layer, 2.9; the dense models' and the 35B's MTP layer
-is the text's nextn layer; GLM's MTP layer is there but not run), `dflash.manifest.txt` (Flash Next's, the 35B's, the 27B's and GLM's DFlash2
-drafters, converted from incoai's, RadixArk's and z-lab's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`
+Next; DSF's DSpark drafter with its tensors under `mtp.`; M5N's MTP layer, 2.9; the 27B's, the 9B's and the 35B's MTP layer
+is the text's nextn layer; GLM's MTP layer is there but not run), `dflash.manifest.txt` (Flash Next's, the 35B's, the 27B's, Muse Glimmer's and GLM's DFlash2
+drafters, converted from incoai's, RadixArk's, z-lab's and Meta's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`
 (M5N's also has `mm.img_break` and `mm.img_end`: the text model's embeddings of `[IMG_BREAK]` and `[IMG_END]` as its
 Q8_0 rows read, which the encoder writes into an image's block), `abliterated.manifest.txt` (2.7), `draft_vocab.bin` (Flash Next's, the 35B's too), tokenizer, chat template, generation
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
@@ -378,17 +409,18 @@ of strength s_j. The engine does that to the matrix's output instead of the matr
 sum_j b_j (b_j . y). It is the same edit whatever the matrix's type, without a second quantization, and on the CPU's and
 GPUs' experts alike: an MoE layer's sum of routed and shared experts takes one projection where a LoRA of them has a
 product per expert. Most are a step of the kernel that adds the output to the residual (`op_add_edit`, `op_gr_write`,
-`op_moe_combine`), the others a kernel of their own (`op_edit`: GLM, DSF, INK, M5N). On an RTX 5090 an edit of two directions
-adds 3 us to a layer's write of up to 64 tokens (`tool/check_fusion.cu`), so 0.2 ms to a step of the 35B.
+`op_moe_combine`), the others a kernel of their own (`op_edit`: GLM, DSF, INK, M5N, and Muse Glimmer, whose directions
+are of a writer's output before its post norm). On an RTX 5090 an edit of two directions adds 3 us to a layer's write of
+up to 64 tokens (`tool/check_fusion.cu`), so 0.2 ms to a step of the 35B.
 
 `abliterated.manifest.txt` names the b_j, f32 tensors `[k][D]` (k up to 4) that the engine always loads with their
-layers' dense weights (`TensorCache::edit`); tensors that are the same bytes share an entry, so a package grows by 1.3 MB
-at most:
+layers' dense weights (`TensorCache::edit`); tensors that are the same bytes share an entry, so a package grows by 2.8 MB
+at most (Muse Glimmer's 104 directions, one per writer):
 
 | tensor | edits | models |
 |---|---|---|
 | `blk.<l>.attn.edit` | the attention's or GDN's (KDA's, GDP's) output | all |
-| `blk.<l>.ffn.edit` | the FFN's output: a dense FFN's, or the routed and shared experts' sum (M5N: the shared expert's and the latent's projection up, each) | QFN, 35B, 27B, 9B, M5N |
+| `blk.<l>.ffn.edit` | the FFN's output: a dense FFN's, or the routed and shared experts' sum (M5N: the shared expert's and the latent's projection up, each) | QFN, 35B, 27B, 9B, M5N, Glimmer |
 | `blk.<l>.shexp.edit` | the shared expert's alone, or a dense layer's FFN's | GLM, DSF |
 | `blk.<l>.engram.edit` | the Engram value | DSF |
 | `embd.edit` | the token embedding, as the CPU reads its rows | 27B |
@@ -401,7 +433,7 @@ Switching `abliterated` takes effect between steps, with nothing in flight: the 
 (`abliterations` in `tool/model_sources.json`), and `tool/model_zip.py` packs them; `--update-abliteration` puts them
 into an existing package in place, its other tensors staying where they are. Refusals are of 100 harmful requests (the
 first of mlabonne/harmful_behaviors's test split, thinking off), stock and abliterated, at the Q4 (QFN: Q3; DSF, GLM: Q2;
-M5N: its author's count, at reasoning effort low, not yet Flashbang's):
+M5N, Muse Glimmer: its author's count, at reasoning effort low, not yet Flashbang's):
 
 | model | abliteration | from | edits | refusals |
 |---|---|---|---|---|
@@ -413,6 +445,7 @@ M5N: its author's count, at reasoning effort low, not yet Flashbang's):
 | GLM | huihui-ai's | its matrices beside the stock ones, in UD-IQ4_XS GGUFs | one direction, s = 2.4, layers 15 - 36's attention and shared expert | 99, 11 |
 | INK | OpenUncensored's | their rank-2 LoRA | two directions, s = 4 and (the looped layers) 2.5, layers 4 - 23's attention | 100, 23 |
 | M5N | OpenUncensored's | their rank-2 basis and strength per block | two directions, s = 1, blocks 8 - 35's mixer and FFN | its author's: 98, 3 |
+| Glimmer | OpenUncensored's | a unit direction and strength per writer | one direction (layer 28's) through each post norm's gain, s = 1, every layer's attention and FFN | its author's: 99, 5 |
 
 ### 2.8 Image models
 
@@ -504,12 +537,14 @@ time a step on an RTX 3090 and three (ranks 32, 32 and 64) 32%; a 1024 x 1024 pi
 s instead of 4.8.
 
 **Residual view** (`dream`, off by default; `rt/dream.h`, `rt/mind.h`), an experiment: pictures of the language model's
-internal state while it replies, not of its words. It needs the 9B, the 27B, the 35B, Flash Next or Mistral 5 Nano and a
+internal state while it replies, not of its words. It needs the 9B, the 27B, the 35B, Flash Next, Mistral 5 Nano or Muse
+Glimmer and a
 projection for the pair, `residual-view-<model>-<image model>.bin` beside the image package (a download of the app's,
 section 9); `dream_map` names another. The 9B with MOSS-Image needs none (below). Its input: of the 35B and Flash Next
 the inputs of five layers that their DFlash2 drafter reads (the taps, 2.1: 10240 and 12800 floats a token; `dflash` 1,
 or auto: Flash Next's always, the 35B's when `dream` is on as the engine starts, so turning it on later takes a
-restart), of the 9B and the 27B their last layer's rows before its norm (4096 and 5120; `hmind` in `rt/dense.h`), of
+restart), of the 9B, the 27B and Muse Glimmer their last layer's rows before its norm (4096, 5120 and 6656; `hmind` in
+`rt/dense.h`; Glimmer's messages' headers, `<|start|>` .. `<|message|>`, left out of a picture), of
 Mistral 5 Nano its head's read before the norm, its three streams summed by their sigmoid gates (3072; `mix` in
 `rt/m5n.h`; its chat template's tokens, left out of a picture, are its first 1000 ids). For FLUX 3 a small causal
 transformer on the image model's GPU turns those of the last 72 tokens into rows of FLUX 3's projected prompt (3072
@@ -533,7 +568,8 @@ states as it reads the same texts (15,840 passages, 835 of the 984 held out): of
 of the variance, and the passage's own rows are the nearest of 4000 for 93%, 93% and 96% (the 35B's 70% and 93%).
 Mistral 5 Nano's (162 MB), on its states as it reads the same texts in its own chat template, a FLUX
 token's row that of its token that reads the FLUX token's last byte, 60% and 85% (a matrix: 41% and 68%, the 9B's 56%
-and 90%; normalizing its rows changes neither). Six held-out passages come out much the same with each of the four, and
+and 90%; normalizing its rows changes neither). Muse Glimmer's (173 MB), fitted so on its Q4_K's states, 68% and 93% (a
+matrix: 53% and 85%). Six held-out passages come out much the same with each of the four, and
 as FLUX's own picture of their words for five (`misc/residual-view-flux-maps.png`).
 
 Prose as a prompt paints a page of words, and so do these rows; `letters` is the mean row of 80 prompts for pages,
@@ -588,7 +624,8 @@ tokens, then each of the D outputs scaled to the spread of the 9B's (ridge shrin
 27B's (42 MB) and Flash Next's (105 MB) are fitted on 1.29 million tokens of 1,297 texts the models read, held out 70
 others: the cosine after the norm is 0.82 and 0.76 (medians 0.84 and 0.80; the mean row's 0.34). The 35B's (84 MB), of
 193,000 tokens of 240 passages of replies, 0.68 on 30 others. Mistral 5 Nano's (25 MB, not in the catalog), of the same
-texts in its own chat template, each 9B row paired with its row that has read the same bytes, 0.65 (median 0.69). Of
+texts in its own chat template, each 9B row paired with its row that has read the same bytes, 0.65 (median 0.69); Muse
+Glimmer's (55 MB) so, 0.74 (median 0.78). Of
 pictures of six held-out passages, the 27B's come out as the 9B's own for five, Flash Next's for all six
 (`misc/residual-view-moss-maps.png`).
 
@@ -1079,9 +1116,9 @@ tokens.
   again in chunks of 32 tokens, WY form, f32, the state in shared memory), RoPE, KV append, paged attention, QSA
   indexer, routing (fused top-k + plan at <= 4 tokens), SwiGLU, expert gather/combine, the abliteration's edits (2.7),
   n-gram gate and conv, argmax, the vision encoder's f16 tensor-core GEMM and flash attention.
-  Attention (`op_attn`, QFN and the dense models, every step size) works in tiles of up to 128 rows: up to 32 consecutive
-  queries of a segment times the q heads that share a KV head (the 35B 16 x 8, Flash Next 10 x 12, the 27B 21 x 6), so a
-  key is read once for all of them. q.K and P V run on the tensor cores with 16-bit operands under an online softmax, the
+  Attention (`op_attn`, QFN and the dense models, every step size; heads of 256, Muse Glimmer's of 128 with its window)
+  works in tiles of up to 128 rows: up to 32 consecutive queries of a segment times the q heads that share a KV head (the
+  35B 16 x 8, Flash Next 10 x 12, the 27B 21 x 6, Muse Glimmer 8 x 16), so a key is read once for all of them. q.K and P V run on the tensor cores with 16-bit operands under an online softmax, the
   next 32 keys loading meanwhile; e4m3 rows become halves by moving bits. A tile's keys are split into parts and
   `k_attn_merge` joins their partial results: 32 parts in steps of up to 16 tokens, so a sequence's sums do not depend on
   the step's other rows, a thread block taking several where there are many rows; in larger steps as many as fill the GPU
@@ -1138,7 +1175,9 @@ tokens.
   resident experts' plan; relu2; the resident experts' weighted gather and the latent's norm. Its quantized matrices and
   experts go through fbcu (`Model::gemm` as GLM's), the f32 ones `op_gemvf` / `op_gemmf`. `rt/m5n_vision.cu`: the
   encoder's patches, norms, SwiGLU and 2-D rotation; its GEMMs are the vision encoders' `op_hgemm`, its attention
-  `rt/flux.cu`'s `op_attn128`.
+  `rt/flux.cu`'s `op_attn128`. `rt/glimmer_vision.cu`: Muse Glimmer's encoder's patches (in window order), position
+  embedding, LayerNorms, 2-D rotation and 2 x 2 merge, and its attention (heads of 96, q.K and P V on the tensor
+  cores, a block per 64 queries and head over the keys of their windows, or all of them); its GEMMs `op_hgemm`.
 - `rt/dflash.cu`: the DFlash2 drafter's ops: the taps, the context's K and V into the rings, the dynamic
   convolutions, q and k norms and rotation, the block attention (its context split over blocks, 2 key tiles each at
   least, and merged by the last, as Inkling's drafter's), the selector's walk over op_sample_cand's candidates (its top

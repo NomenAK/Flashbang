@@ -1763,6 +1763,189 @@
         "size": 3010,
         "sha256": "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
       }
+    },
+    "glimmer-q2": {
+      "model": "glimmer",
+      "quant": "Q2",
+      "name": "Muse-Glimmer-1.5-30B-Q2",
+      "text": [
+        {
+          "name": "Muse-Glimmer-1.5-30B-IQ2_M.gguf",
+          "convert": "quantize",
+          "from": "glimmer_quant",
+          "type": "IQ2_M",
+          "args": ["--output-tensor-type", "q6_k", "--tensor-type", "blk\\.[0-5]\\.ffn_down=iq3_s", "--tensor-type", "ffn_down=iq3_xxs", "--tensor-type", "attn_q=iq3_xxs", "--tensor-type", "attn_gate=iq3_xxs"],
+          "sha256": "4a1c954a5554bea04d108c933e5a606827615cfb1e8627e747bc7b1597ae4a49",
+          "size": 10583105856
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF/resolve/4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+          "name": "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+          "sha256": "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057",
+          "size": 3852786720
+        }
+      ],
+      "dflash": {
+        "name": "muse-glimmer-1.5-30b-dflash2-q4.gguf",
+        "source": "dflash2_glimmer",
+        "sha256": "a40782d6530a6024cd2e163414f33f614f4383048194ebb0dcb65c32bd6182f9",
+        "size": 1870907712,
+        "quants": {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "name": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+          "size": 1883980192
+        }
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+          "size": 28129897
+        },
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+          "size": 178
+        },
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+          "size": 17034
+        }
+      ],
+      "license": {
+        "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/LICENSE",
+        "name": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      }
+    },
+    "glimmer-q3": {
+      "model": "glimmer",
+      "quant": "Q3",
+      "name": "Muse-Glimmer-1.5-30B-Q3",
+      "text": [
+        {
+          "name": "Muse-Glimmer-1.5-30B-IQ3_M.gguf",
+          "convert": "quantize",
+          "from": "glimmer_quant",
+          "type": "IQ3_M",
+          "args": ["--tensor-type", "blk\\.[0-5]\\.ffn_down=q4_k", "--tensor-type", "ffn_down=iq4_xs"],
+          "sha256": "91bf7957e65fabbac73a70fe873cc968e65677224ec9fa38f7938c648c69482b",
+          "size": 13439222080
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF/resolve/4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+          "name": "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+          "sha256": "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057",
+          "size": 3852786720
+        }
+      ],
+      "dflash": {
+        "name": "muse-glimmer-1.5-30b-dflash2-q4.gguf",
+        "source": "dflash2_glimmer",
+        "sha256": "a40782d6530a6024cd2e163414f33f614f4383048194ebb0dcb65c32bd6182f9",
+        "size": 1870907712,
+        "quants": {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "name": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+          "size": 1883980192
+        }
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+          "size": 28129897
+        },
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+          "size": 178
+        },
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+          "size": 17034
+        }
+      ],
+      "license": {
+        "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/LICENSE",
+        "name": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      }
+    },
+    "glimmer-q4": {
+      "model": "glimmer",
+      "quant": "Q4",
+      "name": "Muse-Glimmer-1.5-30B-Q4",
+      "text": [
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "name": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91",
+          "size": 15686273440
+        }
+      ],
+      "vision": [
+        {
+          "url": "https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF/resolve/4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+          "name": "mmproj-Muse-Glimmer-1.5-30B-BF16.gguf",
+          "sha256": "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057",
+          "size": 3852786720
+        }
+      ],
+      "dflash": {
+        "name": "muse-glimmer-1.5-30b-dflash2-q4.gguf",
+        "source": "dflash2_glimmer",
+        "sha256": "a40782d6530a6024cd2e163414f33f614f4383048194ebb0dcb65c32bd6182f9",
+        "size": 1870907712,
+        "quants": {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF/resolve/916bf4e6737f6e99751310a7d4c569f21da516aa/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "name": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+          "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2",
+          "size": 1883980192
+        }
+      },
+      "assets": [
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/tokenizer.json",
+          "name": "tokenizer.json",
+          "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+          "size": 28129897
+        },
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/generation_config.json",
+          "name": "generation_config.json",
+          "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+          "size": 178
+        },
+        {
+          "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/chat_template.jinja",
+          "name": "chat_template.jinja",
+          "sha256": "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3",
+          "size": 17034
+        }
+      ],
+      "license": {
+        "url": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/resolve/4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa/LICENSE",
+        "name": "LICENSE",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+        "size": 11358
+      }
     }
   },
   "qfn_mtp": {
@@ -2264,6 +2447,43 @@
     ],
     "license": "Apache-2.0"
   },
+  "dflash2_glimmer": {
+    "repo": "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant/resolve/f8417c127ef82fd30337acd210ea2a89c9f9f65c/",
+    "source": "meta-models/Muse-Glimmer-1.5-30B-assistant model.safetensors (DFlash2DraftModel, BF16) @ f8417c127ef82fd30337acd210ea2a89c9f9f65c, matrices as meta-models/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf",
+    "files": [
+      {
+        "name": "model.safetensors",
+        "sha256": "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa",
+        "size": 5544328424
+      },
+      {
+        "name": "config.json",
+        "sha256": "95cc5118840ab82671bce4f68b05d670b27794a1c7eedc4fdfe15e39a404f92c",
+        "size": 1173
+      }
+    ],
+    "license": "Apache-2.0"
+  },
+  "glimmer_quant": {
+    "about": "Muse Glimmer 1.5's Q2 and Q3: llama-quantize of ggml-org's BF16 GGUF with an importance matrix, both from llama.cpp at e922afc6 with PR 35153 (dff27de4) merged, built with MSVC 19.51 and CUDA 13.4; the matrix is llama-imatrix -c 512 -fa on (122 chunks) of meta-models' Q4_K GGUF over calibration_datav3.txt",
+    "bf16": {
+      "url": "https://huggingface.co/ggml-org/Muse-Glimmer-1.5-30B-GGUF/resolve/4d7120d7c9272fb8b6a99856c30d1a551dcbc2aa/Muse-Glimmer-1.5-30B-BF16.gguf",
+      "name": "Muse-Glimmer-1.5-30B-BF16.gguf",
+      "sha256": "651f3e7ef198452db679b9c8d45f77a04dc74d8a8d60df0a569a4440044deecb",
+      "size": 55725521120
+    },
+    "imatrix": {
+      "name": "Muse-Glimmer-1.5-30B.imatrix.gguf",
+      "sha256": "588bf542f6dc27dfd8a36a450a7b3b7c1183b42e2e8f6d83b8f76ac78e139d19",
+      "size": 26804672
+    },
+    "calibration": {
+      "url": "https://gist.githubusercontent.com/bartowski1182/eb213dccb3571f863da82e99418f81e8/raw/41ae165614f4041c262fa8fe668bbe3efd9eb695/calibration_datav3.txt",
+      "name": "calibration_datav3.txt",
+      "sha256": "200e109bcd2b599fabcceaada7f52bbd1e7c8f9ae030b8dc59c011de039a8026",
+      "size": 279515
+    }
+  },
   "m5n_checkpoint": {
     "repo": "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/resolve/9cd610c3f4de49ebdaed5ca745acee74757713d6/",
     "about": "Mistral 5 Nano's consolidated checkpoint, converted to GGUFs by tool/m5n_pack.py",
@@ -2403,6 +2623,13 @@
       "about": "OpenUncensored's abliteration of Mistral 5 Nano: a rank-2 refusal basis per block, projected out of the mixer's output and the FFN's (the shared expert's and the routed experts' projection up) of blocks 8 - 35, the experts left as they are",
       "from": {
         "edit": "https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored/resolve/294c181d3df6fb3f44fb285049066322ee61ca5a/abliteration_edit.safetensors"
+      }
+    },
+    "glimmer": {
+      "source": "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored",
+      "about": "OpenUncensored's abliteration of Muse Glimmer 1.5: one refusal direction r (layer 28's, read over the model's own reasoning) taken out of what every attention and FFN of blocks 0 - 51 adds to the residual stream, at strength 1; each writer's direction is g r / |g r|, g the gain of its post norm, and comes out of its output before that norm",
+      "from": {
+        "edit": "https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/resolve/c3493142291b7dc20c84c3adbbd893b9f365769d/abliteration_edit.safetensors"
       }
     }
   }

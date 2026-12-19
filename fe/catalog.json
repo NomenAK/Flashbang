@@ -277,6 +277,36 @@
       "core": 58530823036,
       "source": "mistralai/NemoChonk-Nano-95B-A7B-Preview checkpoint, converted to Mistral-5-Nano-MXFP4",
       "release": "NemoChonk-Nano-95B-A7B-Preview"
+    },
+    {
+      "key": "glimmer-q2",
+      "file": "Muse-Glimmer-1.5-30B-Q2.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Muse-Glimmer-1.5-30B-Flashbang/resolve/b8d8adb4b2c5554ffcb7d8b8706e510b1c14647a/Muse-Glimmer-1.5-30B-Q2.flashbang.zip",
+      "size": 16344178906,
+      "sha256": "568277947c0eec29d5cb87d21b5284fa539c01951e3736c26fdc3c1a302c1419",
+      "core": 14422708224,
+      "source": "ggml-org/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-BF16, quantized to IQ2_M with an importance matrix",
+      "release": "Muse-Glimmer-1.5-30B"
+    },
+    {
+      "key": "glimmer-q3",
+      "file": "Muse-Glimmer-1.5-30B-Q3.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Muse-Glimmer-1.5-30B-Flashbang/resolve/59bce95ef20badd12fae63f69e44fa3261ac5b65/Muse-Glimmer-1.5-30B-Q3.flashbang.zip",
+      "size": 19200292661,
+      "sha256": "828f0f2d9ec9e931dce52dc3d5aa0bd4e6fa8ce67f288cbfcfc0f4730d58bab0",
+      "core": 17278824448,
+      "source": "ggml-org/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-BF16, quantized to IQ3_M with an importance matrix",
+      "release": "Muse-Glimmer-1.5-30B"
+    },
+    {
+      "key": "glimmer-q4",
+      "file": "Muse-Glimmer-1.5-30B-Q4.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Muse-Glimmer-1.5-30B-Flashbang/resolve/4e3cc3b30ead2b425a6b1c5013525f6cd6808f7f/Muse-Glimmer-1.5-30B-Q4.flashbang.zip",
+      "size": 21448107575,
+      "sha256": "953c9494496f8b5044bc60be5c3e39152d9d67b68ce578a5b2a015257efd339f",
+      "core": 19525890048,
+      "source": "meta-models/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-INT4-Q4_K",
+      "release": "Muse-Glimmer-1.5-30B"
     }
   ],
   "residual_views": [

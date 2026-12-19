@@ -301,7 +301,7 @@ python tool\load.py --n 16                                        the same throu
   | algr-net's | 158.1 | 87.1 | 146.9 | 194.3 | 130.3 |
 
   Intuit's was faster on stories alone; thinking ran slower on each of the six prompts.
-- **DFlash2** (`dflash`; on by default for Flash Next, and for the 35B while Residual view is on). The 35B's: `tool/dflash_ref.py` over a dump of one greedy coding prompt (Q2, 128 blocks): the
+- **DFlash2** (`dflash`; on by default for Flash Next and Muse Glimmer, and for the 35B while Residual view is on). The 35B's: `tool/dflash_ref.py` over a dump of one greedy coding prompt (Q2, 128 blocks): the
   engine's drafts are the reference's up to the first difference in 99% of blocks for the first and 88% for all seven
   (their probabilities within 0.008 on average), and the sequence keeps 3.7 of each block's 7, the same with the bf16
   drafter as with the packages' Q8_0. A draft pass costs about 1.1 ms on a 4090 (Nsight: the lm head's candidates
@@ -355,6 +355,9 @@ python tool\load.py --n 16                                        the same throu
   experts), within the runs' spread of 4 and 1 (the same 8 streams with 4 ran 134.2 and 140.2 in two sessions). The
   third and fourth chain slots gained within noise at 4 streams and took about 370 resident experts (760 MiB), so the auto
   value with DFlash2 is 2.
+  Muse Glimmer's (Meta's, trained on blocks of 16 and run on 8) keeps about half its drafts: the Q4 (`bench --gen 256
+  --preload wait` over its goldens, greedy), tok/s a stream at 1 / 4 streams, on the 4090 59.5 / 61.2 against 48.8 / 48.5
+  without it (55% / 58% of its drafts kept), on a 3090 at 300 W 52.7 / 50.0 against 42.4 / 42.3 (51% / 63%).
 - **Copied drafts** (`copy_drafts`, Flash Next and the 35B, with MTP): one stream, `bench --streams 1 --gen 512
   --preload wait --promote 0` (greedy, thinking off) over 6 prompts of about 1.3K tokens (`tool/coding_prompts.py`: a
   source excerpt and a task, either the complete updated code, edits, or new code beside it), each prompt with
@@ -449,7 +452,9 @@ python tool\load.py --n 16                                        the same throu
   the Q2's 16K and 0.11 s off the Q4's. The GDN layers in chunks (`check_gdn`, a layer's 1024 tokens with the state in
   bf16: 480 µs instead of 1158 on the 3090, 171 instead of 874 on the 4090) took 0.31 s more off the Q2's 16K and 0.29
   off the Q4's. The dense models' matrices leave them less to gain: at 16K the 27B Q2 on the 4090 took 6.65 s instead of
-  7.21, the 9B Q4 on the 3090 4.71 instead of 4.94.
+  7.21, the 9B Q4 on the 3090 4.71 instead of 4.94. Muse Glimmer's Q4, three layers in four within a window of 2048
+  (`bench --streams 1 --gen 8 --context 32768`): 1.39 s at 4K and 5.75 s at 16K on the 4090, 3.37 and 14.10 s on the
+  3090. With every core busy elsewhere (a `llama-quantize`) the 4090 took 2.07 and 7.78 s.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own
   (RUNTIME.md 4, 5) and a GPU keeps at most `prefill_kernels` of a prompt's kernels in flight, so a long prompt does
   not set every stream's pace. With most experts resident the GPU is what they share: QFN Q2 on a 4090 + 3090, 20

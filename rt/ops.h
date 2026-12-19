@@ -153,20 +153,26 @@ void op_sigmul(float* y, const float* z, size_t n, cudaStream_t st);
 // NeoX rotary on the first rd (64) dims of each row; row r is token r / heads at its rotary position. Interleaved M-RoPE
 // (sections 11, 11, 10): pair i turns with the position's component i % 3 (t, row, col), one value for text
 void op_rope(float* x, int rows, int ld, int heads, int rd, float base, const Meta* m, cudaStream_t st);
+// rotary on pairs (2i, 2i + 1) of each row's first rd dims (llama.cpp's NORM), at the token's position m->pos
+void op_rope_pairs(float* x, int rows, int ld, int heads, int rd, float base, const Meta* m, cudaStream_t st);
+// x = cap tanh(x scale / cap)
+void op_softcap(float* x, size_t n, float scale, float cap, cudaStream_t st);
 // KV cache element formats; kvstride and the cache offsets are in elements
 enum { KV_F32, KV_F16, KV_BF16, KV_E4M3 };
 inline int kv_bytes(int kvt) {
     return kvt == KV_F32 ? 4 : kvt == KV_E4M3 ? 1 : 2;
 }
-// K/V rows of the T tokens into their pages (page p at Kc + p * kvstride, [KP][nkv][256], format kvt) at their positions
+// K/V rows of the T tokens into their pages (page p at Kc + p * kvstride, [KP][nkv][hd], format kvt) at their positions
 void op_kv_append(const float* k, const float* v, void* Kc, void* Vc, size_t kvstride, int kvt, int nkv, int T, const Meta* m,
-                  cudaStream_t st);
-// causal attention of each query over its sequence's pages up to its position (nh q heads, nkv kv heads, 256), or
-// only over the blocks op_idx_select kept and its tail (sel, may be null); out *= sigmoid(gate in qg). At most nseg
-// segments; tmp: (MT + 2) * 8 * nh * 258 floats, sets (with sel): op_idx_select's scores, which it overwrites (a pass per
-// (MT + 2) / 3 tiles of queries)
+                  cudaStream_t st, int hd = 256);
+// causal attention of each query over its sequence's pages up to its position (nh q heads, nkv kv heads of hd, 128 or 256),
+// or only over the blocks op_idx_select kept and its tail (sel, may be null), or (win > 0) over the win positions up to
+// its own; out *= sigmoid(gate): a row's (query and head) at qg + row * gs, or with gs 0 after its q in qg (q | gate,
+// hd each). At most nseg segments; tmp: (MT + 2) * 8 * nh * (hd + 2) floats, sets (with sel): op_idx_select's scores,
+// which it overwrites (a pass per (MT + 2) / 3 tiles of queries)
 void op_attn(const float* q, const void* Kc, const void* Vc, size_t kvstride, int kvt, int nh, int nkv, const float* qg, float* out, int T,
-             int nseg, int ctx, const Meta* m, const int* sel, cudaStream_t st, float* tmp, float* sets = nullptr);
+             int nseg, int ctx, const Meta* m, const int* sel, cudaStream_t st, float* tmp, float* sets = nullptr, int hd = 256, int win = 0,
+             int gs = 0);
 // the T tokens' raw indexer keys (IDIM each) into their pages (page p's region at Ic + p * IPAGE); then the key of each
 // block a token completes: the mean of its raw keys, RMS-normed with kn, rotated (64 dims) at the block's first position
 void op_idx_append(const float* k, float* Ic, const float* kn, float eps, float base, int T, const Meta* m, cudaStream_t st);

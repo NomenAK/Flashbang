@@ -115,10 +115,10 @@ impl Test {
         );
         let mut jobs = JoinSet::new();
         let mut ids = Vec::new();
-        // Inkling's and GLM's templates have no thinking switch: their least effort
+        // Inkling's, GLM's and Glimmer's templates have no thinking switch: their least effort
         let least = match session.tokens.kind {
             crate::vision::Kind::Inkling => Some("none"),
-            crate::vision::Kind::Glm => Some("low"),
+            crate::vision::Kind::Glm | crate::vision::Kind::Glimmer => Some("low"),
             _ => None,
         };
         for index in 0..streams {
