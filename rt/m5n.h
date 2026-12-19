@@ -677,11 +677,14 @@ struct Model {
 
     // ---- GPU pieces
 
-    // Y[M][N] = X[M][K] W^T, as glm::Model::gemm
-    void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr) {
+    static bool is_fl(int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; }
+    static bool can_q32(const Wt& wt) { return !is_fl(wt.type) && cu_act(wt.type) == (32 << 8); }
+
+    // Y[M][N] = X[M][K] W^T, as glm::Model::gemm; quantized: act already holds X quantized for wt (cu_act == 32<<8)
+    void gemm(const Wt& wt, const float* X, float* Y, int M, cudaStream_t st, const Wt* prev = nullptr, bool quantized = false) {
         if (wt.type == fb::T_BF16 && M <= (wt.K < 1024 ? 8 : 4) && op_gemvb(wt.p, wt.N, Y, nullptr, 0, nullptr, X, M, wt.K, st))
             return;
-        if (wt.type == fb::T_F32 || wt.type == fb::T_F16 || wt.type == fb::T_BF16) {
+        if (is_fl(wt.type)) {
             const int ft = wt.type == fb::T_F32 ? 0 : wt.type == fb::T_F16 ? 1 : 2;
             if (wt.K < 1024 ? M > 8 : M > 16 && wt.N > 32 && wt.N * M > 12000)
                 op_gemmf(wt.p, ft, X, Y, M, wt.N, wt.K, 1, st);
@@ -690,10 +693,33 @@ struct Model {
             return;
         }
 
-        const auto fl = [](int t) { return t == fb::T_F32 || t == fb::T_F16 || t == fb::T_BF16; };
-        if (!prev || fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type))
+        if (!quantized && (!prev || is_fl(prev->type) || prev->K != wt.K || cu_act(prev->type) != cu_act(wt.type)))
             cu_quant(wt.type, X, M, wt.K, act);   // every K is a multiple of 256
         cu_gemm(wt.type, wt.p, wt.ld, act, Y, M, wt.N, wt.K, M <= 8 ? CU_GEMV : M <= 32 ? CU_MMA32 : CU_MMA);
+    }
+
+    // up to 4 matrices over the same X: fuses Q8_0 decode GEMVs into one launch, else falls back to gemm(..., prev)
+    void gemm_multi(const Wt* const* wts, float* const* ys, int nw, const float* X, int M, cudaStream_t st, bool quantized = false) {
+        if (M <= 4 && nw >= 2 && nw <= 4) {
+            const int t = wts[0]->type, K = wts[0]->K;
+            const size_t ld = wts[0]->ld;
+            CuMats ms{};
+            bool ok = t == fb::T_Q8_0 && K != 768;
+            for (int i = 0; i < nw && ok; i++) {
+                ok &= wts[i]->type == t && wts[i]->K == K && wts[i]->ld == ld && wts[i]->N % 4 == 0;
+                ms.W[i] = (const uint8_t*)wts[i]->p;
+                ms.C[i] = ys[i];
+                ms.N[i] = wts[i]->N;
+            }
+            if (ok) {
+                if (!quantized)
+                    cu_quant(t, X, M, K, act);
+                if (cu_gemv_multi(t, ms, ld, act, M, K))
+                    return;
+            }
+        }
+        for (int i = 0; i < nw; i++)
+            gemm(*wts[i], X, ys[i], M, st, i ? wts[i - 1] : nullptr, !i && quantized);
     }
 
     static const float* fp(const Wt& t) { return (const float*)t.p; }
@@ -702,15 +728,19 @@ struct Model {
     // stage the CPU leg's input into mapped host memory (staged(T))
     void pre_route(int l, int T, cudaStream_t st, bool host = false) {
         Layer& lw = L[l];
-        m5n_read(R, fp(lw.sr), fp(lw.short_norm), eps, xs, T, st);
-        gemm(lw.router, xs, lg, T, st);
+        const bool qr = can_q32(lw.router), ql = can_q32(lw.ldown) && (is_fl(lw.router.type) || qr);
+        if (qr || ql)
+            m5n_read_quant(R, fp(lw.sr), fp(lw.short_norm), eps, qr && ql ? nullptr : xs, act.q, act.s, T, st);
+        else
+            m5n_read(R, fp(lw.sr), fp(lw.short_norm), eps, xs, T, st);
+        gemm(lw.router, xs, lg, T, st, nullptr, qr);
         const int* sl = xc->L[l].dslot;
         if (T > MOE_T) {   // the passes' plans by the map this routing saw (a promotion may patch it meanwhile)
             CK(cudaMemcpyAsync(rslot, sl, NE * 4, cudaMemcpyDeviceToDevice, st));
             sl = rslot;
         }
         m5n_route(lg, fp(lw.bias), rscale, T, ids, wts, sl, ng, gslot, goff, rows, pos, nmiss, st);
-        gemm(lw.ldown, xs, zl, T, st);
+        gemm(lw.ldown, xs, zl, T, st, nullptr, ql);
         if (host) {
             const size_t o = l * a2();
             const int A = T * TOPK;
@@ -721,51 +751,74 @@ struct Model {
     // block l's mixer between its read and write
     void mixer(int l, int T, cudaStream_t st) {
         Layer& lw = L[l];
-        m5n_read(R, fp(lw.ar), fp(lw.attn_norm), eps, x, T, st);
-        if (is_attn(l))
-            attention(l, T, st);
+        const bool qx = is_attn(l) ? can_q32(lw.q) : can_q32(lw.wq);
+        if (qx)
+            m5n_read_quant(R, fp(lw.ar), fp(lw.attn_norm), eps, x, act.q, act.s, T, st);
         else
-            gdp(l, T, st);
+            m5n_read(R, fp(lw.ar), fp(lw.attn_norm), eps, x, T, st);
+        if (is_attn(l))
+            attention(l, T, st, qx);
+        else
+            gdp(l, T, st, qx);
         m5n_write(R, is_attn(l) ? y : ygdp, nullptr, fp(lw.aw), fp(lw.ak), T, st);
     }
 
-    void gdp(int l, int T, cudaStream_t st) {
+    void gdp(int l, int T, cudaStream_t st, bool xq = false) {
         Layer& lw = L[l];
         const int gi = gdp_before(l) - gdp_before(l0);   // this stage's GDP layer
         float* tail = ctail + (size_t)gi * 3 * GC;
         void* Sl = (uint8_t*)S + (size_t)gi * GS * sbytes();
-        gemm(lw.wq, x, gq, T, st);
-        gemm(lw.wk, x, gk, T, st, &lw.wq);
-        gemm(lw.wv, x, gv, T, st, &lw.wk);
-        gemm(lw.wg, x, gz, T, st, &lw.wv);
-        gemm(lw.wa, x, ga, T, st);
-        gemm(lw.wb, x, gb, T, st);
-        op_conv_silu(gq, tail, sC, fp(lw.cq), T, GQ, md, st);
-        op_conv_silu(gk, tail + 3 * GQ, sC, fp(lw.ck), T, GKW, md, st);
-        op_conv_silu(gv, tail + 3 * (GQ + GKW), sC, fp(lw.cv), T, GVW, md, st);
-        op_l2heads(gq, T, GQ, GH, GK, st);
-        op_l2heads(gk, T, GKW, GH * GN, GK, st);
-        m5n_gdp(gq, gk, gv, ga, gb, fp(lw.alog), fp(lw.dtb), Sl, sfmt, sS, go, T, md, st);
-        m5n_gate_norm(go, gz, fp(lw.onorm), eps, go, T, st);
-        gemm(lw.wo, go, ygdp, T, st);
+        const Wt* gw[4] = { &lw.wq, &lw.wk, &lw.wv, &lw.wg };
+        float* gy[4] = { gq, gk, gv, gz };
+        gemm_multi(gw, gy, 4, x, T, st, xq);
+        if (T <= 8 && lw.wa.type == fb::T_F32 && lw.wb.type == fb::T_F32 && lw.wa.K == D && lw.wb.K == D) {
+            m5n_gemvf2(fp(lw.wa), lw.wa.N, ga, fp(lw.wb), lw.wb.N, gb, x, T, D, st);
+        } else {
+            gemm(lw.wa, x, ga, T, st);
+            gemm(lw.wb, x, gb, T, st);
+        }
+        const bool qwo = can_q32(lw.wo);
+        if (T <= HOST_T) {
+            m5n_gdp_fused(gq, gk, gv, ga, gb, gz, fp(lw.cq), fp(lw.ck), fp(lw.cv), fp(lw.alog), fp(lw.dtb), fp(lw.onorm), eps, tail, sC, Sl,
+                          sfmt, sS, qwo ? nullptr : go, qwo ? act.q : nullptr, qwo ? act.s : nullptr, T, md, st);
+            gemm(lw.wo, qwo ? nullptr : go, ygdp, T, st, nullptr, qwo);
+        } else {
+            op_conv_silu(gq, tail, sC, fp(lw.cq), T, GQ, md, st);
+            op_conv_silu(gk, tail + 3 * GQ, sC, fp(lw.ck), T, GKW, md, st);
+            op_conv_silu(gv, tail + 3 * (GQ + GKW), sC, fp(lw.cv), T, GVW, md, st);
+            op_l2heads(gq, T, GQ, GH, GK, st);
+            op_l2heads(gk, T, GKW, GH * GN, GK, st);
+            m5n_gdp(gq, gk, gv, ga, gb, fp(lw.alog), fp(lw.dtb), Sl, sfmt, sS, go, T, md, st);
+            if (qwo) {
+                m5n_gate_norm_quant(go, gz, fp(lw.onorm), eps, act.q, act.s, T, st);
+                gemm(lw.wo, nullptr, ygdp, T, st, nullptr, true);
+            } else {
+                m5n_gate_norm(go, gz, fp(lw.onorm), eps, go, T, st);
+                gemm(lw.wo, go, ygdp, T, st);
+            }
+        }
         op_edit(ygdp, D, lw.mix_edit, T, D, st);
     }
 
     void* pages(int l) const { return (uint8_t*)kvp + (size_t)(attn_before(l) - attn_before(l0)) * npage * M5N_PAGE * kv_bytes(kvt); }
 
-    void attention(int l, int T, cudaStream_t st) {
+    void attention(int l, int T, cudaStream_t st, bool xq = false) {
         Layer& lw = L[l];
         void* pg = pages(l);
-        gemm(lw.q, x, q, T, st);
-        gemm(lw.k, x, kk, T, st, &lw.q);
-        gemm(lw.v, x, vv, T, st, &lw.k);
-        gemm(lw.ik, x, ikb, T, st, &lw.v);
+        const Wt* aw[4] = { &lw.q, &lw.k, &lw.v, &lw.ik };
+        float* ay[4] = { q, kk, vv, ikb };
+        gemm_multi(aw, ay, 4, x, T, st, xq);
         m5n_layernorm(ikb, fp(lw.ikn_w), fp(lw.ikn_b), ikb, T, ID, leps, st);
         m5n_kv_put(kk, vv, ikb, pg, kvt, T, md, st);
 
         // the indexer's picks of the queries past 2048 positions
-        m5n_layernorm(x, fp(lw.iqn_w), fp(lw.iqn_b), xn, T, D, leps, st);
-        gemm(lw.iq, xn, iq, T, st);
+        if (can_q32(lw.iq)) {
+            m5n_layernorm_quant(x, fp(lw.iqn_w), fp(lw.iqn_b), act.q, act.s, T, D, leps, st);
+            gemm(lw.iq, nullptr, iq, T, st, nullptr, true);
+        } else {
+            m5n_layernorm(x, fp(lw.iqn_w), fp(lw.iqn_b), xn, T, D, leps, st);
+            gemm(lw.iq, xn, iq, T, st);
+        }
         op_gemvf(lw.iw, 0, x, iwt, T, IH, D, st, 1024);
         for (int t0 = 0; t0 < T; t0 += QC) {
             const int nq = std::min(QC, T - t0);
@@ -783,18 +836,23 @@ struct Model {
         Layer& lw = L[l];
         if (FFNS[l] == '.')
             return;
-        m5n_read(R, fp(lw.fr), fp(lw.ffn_norm), eps, xf, T, st);
-        if (is_dense(l)) {
-            gemm(lw.up, xf, hg, T, st);
-            m5n_relu2(hg, hg, (size_t)T * DFF, clamp, st);
-            gemm(lw.down, hg, ys, T, st);
-            op_edit(ys, D, lw.ffn_edit, T, D, st);
-            return;
+        const Wt& up = is_dense(l) ? lw.up : lw.sh_up;
+        const Wt& dn = is_dense(l) ? lw.down : lw.sh_down;
+        const int width = is_dense(l) ? DFF : FF;
+        if (can_q32(up)) {
+            m5n_read_quant(R, fp(lw.fr), fp(lw.ffn_norm), eps, nullptr, act.q, act.s, T, st);
+            gemm(up, nullptr, hg, T, st, nullptr, true);
+        } else {
+            m5n_read(R, fp(lw.fr), fp(lw.ffn_norm), eps, xf, T, st);
+            gemm(up, xf, hg, T, st);
         }
-
-        gemm(lw.sh_up, xf, hg, T, st);
-        m5n_relu2(hg, hg, (size_t)T * FF, clamp, st);
-        gemm(lw.sh_down, hg, ys, T, st);
+        if (can_q32(dn)) {
+            m5n_relu2_quant(hg, act.q, act.s, (size_t)T * width, clamp, st);
+            gemm(dn, nullptr, ys, T, st, nullptr, true);
+        } else {
+            m5n_relu2(hg, hg, (size_t)T * width, clamp, st);
+            gemm(dn, hg, ys, T, st);
+        }
         op_edit(ys, D, lw.ffn_edit, T, D, st);
     }
 
@@ -835,8 +893,12 @@ struct Model {
         } else {
             cu_gemv_grouped(xl.tg, wu, xl.ldg, sb, ng, gslot, goff, rows, gmax, act, gu, FF, DL);
         }
-        m5n_relu2(gu, gu, (size_t)A * FF, clamp, st);
-        cu_quant(xl.td, gu, A, FF, act, mma ? CU_GROUPED : CU_AUTO);
+        if (!is_fl(xl.td) && cu_act(xl.td) == (32 << 8) && !(mma && cu_fp4(xl.td, FF))) {
+            m5n_relu2_quant(gu, act.q, act.s, (size_t)A * FF, clamp, st);
+        } else {
+            m5n_relu2(gu, gu, (size_t)A * FF, clamp, st);
+            cu_quant(xl.td, gu, A, FF, act, mma ? CU_GROUPED : CU_AUTO);
+        }
         if (mma && cu_fp4(xl.td, FF) != cu_fp4(xl.tg, DL))
             cu_mma_tiles(xl.td, FF, ng, goff, gmax, tiles);
         if (mma)
@@ -853,8 +915,13 @@ struct Model {
         if (is_dense(l)) {
             m5n_write(R, ys, nullptr, fp(lw.fw), fp(lw.fk), T, st);
         } else if (is_moe(l)) {
-            m5n_latent_norm(!xc->L[l].ex.empty() ? yg : nullptr, hyr, nmiss, fp(lw.lnorm), eps, rn, T, st);
-            gemm(lw.lup, rn, yl, T, st);
+            if (can_q32(lw.lup)) {
+                m5n_latent_norm_quant(!xc->L[l].ex.empty() ? yg : nullptr, hyr, nmiss, fp(lw.lnorm), eps, act.q, act.s, T, st);
+                gemm(lw.lup, nullptr, yl, T, st, nullptr, true);
+            } else {
+                m5n_latent_norm(!xc->L[l].ex.empty() ? yg : nullptr, hyr, nmiss, fp(lw.lnorm), eps, rn, T, st);
+                gemm(lw.lup, rn, yl, T, st);
+            }
             op_edit(yl, D, lw.ffn_edit, T, D, st);
             m5n_write(R, yl, ys, fp(lw.fw), fp(lw.fk), T, st);
         }
@@ -874,8 +941,13 @@ struct Model {
 
     void head(int nlog, cudaStream_t st) {
         op_gather_rows(R, DR, nlog, Rg, md, st);
-        m5n_read(Rg, fp(out_read), fp(out_norm), eps, xh, nlog, st);
-        gemm(out, xh, logits, nlog, st);
+        if (can_q32(out)) {
+            m5n_read_quant(Rg, fp(out_read), fp(out_norm), eps, nullptr, act.q, act.s, nlog, st);
+            gemm(out, nullptr, logits, nlog, st, nullptr, true);
+        } else {
+            m5n_read(Rg, fp(out_read), fp(out_norm), eps, xh, nlog, st);
+            gemm(out, xh, logits, nlog, st);
+        }
     }
 
     void head_cand(int nlog, cudaStream_t st) {
@@ -912,9 +984,9 @@ struct Model {
         op_rms(h, D, hg + D, 2 * D, fp(mtp.hnorm), 1, T, D, eps, st);
         gemm(mtp.eh, hg, xo, T, st);
         op_rms(xo, D, x, D, fp(lw.attn_norm), 1, T, D, eps, st);
-        gemm(lw.k, x, kk, T, st);
-        gemm(lw.v, x, vv, T, st, &lw.k);
-        gemm(lw.ik, x, ikb, T, st, &lw.v);
+        const Wt* kw[3] = { &lw.k, &lw.v, &lw.ik };
+        float* ky[3] = { kk, vv, ikb };
+        gemm_multi(kw, ky, 3, x, T, st);
         m5n_layernorm(ikb, fp(lw.ikn_w), fp(lw.ikn_b), ikb, T, ID, leps, st);
         m5n_kv_put(kk, vv, ikb, Km, kvt, T, m, st);
     }
@@ -927,8 +999,13 @@ struct Model {
         const Layer& lw = mtp.b;
         op_rms(xi, D, x, D, fp(lw.attn_norm), 1, nf, D, eps, st);
         gemm(lw.q, x, q, nf, st);
-        m5n_layernorm(x, fp(lw.iqn_w), fp(lw.iqn_b), xn, nf, D, leps, st);
-        gemm(lw.iq, xn, iq, nf, st);
+        if (can_q32(lw.iq)) {
+            m5n_layernorm_quant(x, fp(lw.iqn_w), fp(lw.iqn_b), act.q, act.s, nf, D, leps, st);
+            gemm(lw.iq, nullptr, iq, nf, st, nullptr, true);
+        } else {
+            m5n_layernorm(x, fp(lw.iqn_w), fp(lw.iqn_b), xn, nf, D, leps, st);
+            gemm(lw.iq, xn, iq, nf, st);
+        }
         op_gemvf(lw.iw, 0, x, iwt, nf, IH, D, st, 1024);
         for (int t0 = 0; t0 < nf; t0 += QC) {
             const int nq = std::min(QC, nf - t0);
@@ -948,15 +1025,29 @@ struct Model {
         const Wt &eu = mtp.up, &ed = mtp.down;
         cu_quant(eu.type, zl, nf, DL, act);
         cu_gemv_grouped(eu.type, eu.p, eu.ld, eu.ld * FF, ng, gslot, goff, rows, gmax, act, gu, FF, DL);
-        m5n_relu2(gu, gu, (size_t)A * FF, clamp, st);
-        cu_quant(ed.type, gu, A, FF, act);
+        if (can_q32(ed)) {
+            m5n_relu2_quant(gu, act.q, act.s, (size_t)A * FF, clamp, st);
+        } else {
+            m5n_relu2(gu, gu, (size_t)A * FF, clamp, st);
+            cu_quant(ed.type, gu, A, FF, act);
+        }
         cu_gemv_grouped(ed.type, ed.p, ed.ld, ed.ld * DL, ng, gslot, goff, nullptr, gmax, act, yd, DL, FF);
         m5n_moe_gather(yd, pos, wts, yg, nf, st);
-        m5n_latent_norm(yg, nullptr, nmiss, fp(lw.lnorm), eps, rn, nf, st);
-        gemm(lw.lup, rn, yl, nf, st);
+        if (can_q32(lw.lup)) {
+            m5n_latent_norm_quant(yg, nullptr, nmiss, fp(lw.lnorm), eps, act.q, act.s, nf, st);
+            gemm(lw.lup, nullptr, yl, nf, st, nullptr, true);
+        } else {
+            m5n_latent_norm(yg, nullptr, nmiss, fp(lw.lnorm), eps, rn, nf, st);
+            gemm(lw.lup, rn, yl, nf, st);
+        }
         gemm(lw.sh_up, xf, hg, nf, st);
-        m5n_relu2(hg, hg, (size_t)nf * FF, clamp, st);
-        gemm(lw.sh_down, hg, ys, nf, st);
+        if (can_q32(lw.sh_down)) {
+            m5n_relu2_quant(hg, act.q, act.s, (size_t)nf * FF, clamp, st);
+            gemm(lw.sh_down, nullptr, ys, nf, st, nullptr, true);
+        } else {
+            m5n_relu2(hg, hg, (size_t)nf * FF, clamp, st);
+            gemm(lw.sh_down, hg, ys, nf, st);
+        }
         op_add(yl, ys, (size_t)nf * D, st);
         op_add(yl, y, (size_t)nf * D, st);
         op_rms(yl, D, mo, D, fp(mtp.norm), 1, nf, D, eps, st);

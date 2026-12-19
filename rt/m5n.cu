@@ -28,6 +28,19 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+// per-32 symmetric int8 quantization across a full warp (bit-identical to fbcu.cu k_quant<32, 0>)
+__device__ __forceinline__ void quant32(float x, size_t idx, int8_t* aq, float* as) {
+    const int lane = threadIdx.x & 31;
+    float amax = fabsf(x);
+    for (int o = 16; o; o >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const float s = amax / 127.0f;
+    const int q = s > 0 ? __float2int_rn(x / s) : 0;
+    aq[idx] = (int8_t)q;
+    if (!lane)
+        as[idx >> 5] = s;
+}
+
 // the sum over the block, in every thread
 __device__ float block_sum(float v) {
     __shared__ float s[32];
@@ -118,6 +131,31 @@ __global__ void k_read(const float* R, const int* idx, const float* lg, const fl
     for (int k = 0; k < D / 256; k++) {
         const int i = threadIdx.x + k * 256;
         o[i] = y[k] * rs * w[i];
+    }
+}
+
+template <bool WRITE_OUT>
+__global__ void k_read_quant(const float* R, const float* lg, const float* w, float eps, float* out, int8_t* aq, float* as) {
+    const int t = blockIdx.x;
+    const float* r = R + (size_t)t * NR * D;
+    const float c0 = sigm(lg[0]), c1 = sigm(lg[1]), c2 = sigm(lg[2]);
+    float y[D / 256], ss = 0;
+#pragma unroll
+    for (int k = 0; k < D / 256; k++) {
+        const int i = threadIdx.x + k * 256;
+        y[k] = c0 * r[i] + c1 * r[D + i] + c2 * r[2 * D + i];
+        ss += y[k] * y[k];
+    }
+
+    float* o = WRITE_OUT ? out + (size_t)t * D : nullptr;
+    const float rs = rsqrtf(block_sum(ss) / D + eps);
+#pragma unroll
+    for (int k = 0; k < D / 256; k++) {
+        const int i = threadIdx.x + k * 256;
+        const float val = y[k] * rs * w[i];
+        if (WRITE_OUT)
+            o[i] = val;
+        quant32(val, (size_t)t * D + i, aq, as);
     }
 }
 
@@ -283,6 +321,235 @@ __global__ void k_gate_norm(const float* o, const float* z, const float* w, floa
     const int c = r % GH * GV + lane;
     y[i] = x0 * rs * w[c];
     y[i + 32] = x1 * rs * w[c + 32];
+}
+
+__global__ void k_gate_norm_quant(const float* o, const float* z, const float* w, float eps, int8_t* aq, float* as, int n) {
+    const int r = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (r >= n)
+        return;
+
+    const size_t i = (size_t)r * GV + lane;
+    const float z0 = z[i], z1 = z[i + 32], x0 = o[i] * z0 * sigm(z0), x1 = o[i + 32] * z1 * sigm(z1);
+    const float rs = rsqrtf(warp_sum(x0 * x0 + x1 * x1) / GV + eps);
+    const int c = r % GH * GV + lane;
+    quant32(x0 * rs * w[c], i, aq, as);
+    quant32(x1 * rs * w[c + 32], i + 32, aq, as);
+}
+
+// decode GDP (T <= 16): one block per (head, segment) fusing conv4+SiLU, L2 norm, 3-step delta rule, gate norm and optional quant
+constexpr int FG = 4, FI = GK / FG;
+constexpr int FGQ = GH * GK, FGKW = GH * GN * GK, FGVW = GH * GN * GV;
+
+template <int ST, bool QUANT>
+__global__ void __launch_bounds__(256)
+k_gdp_fused(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ a,
+            const float* __restrict__ b, const float* __restrict__ z, const float* __restrict__ cq, const float* __restrict__ ck,
+            const float* __restrict__ cv, const float* __restrict__ A_log, const float* __restrict__ dtb, const float* __restrict__ onorm,
+            float eps, float* tail, size_t cstride, void* S, size_t sstride, float* y, int8_t* aq, float* as, const Meta* m) {
+    const int h = blockIdx.x, sg = blockIdx.y;
+    if (sg >= m->nseg)
+        return;
+
+    const int ts = m->s0[sg], te = ts + m->sn[sg];
+    if (ts >= te)
+        return;
+
+    const int tid = threadIdx.x, g = tid >> 6, j = tid & 63, i0 = g * FI;
+    const int lane = tid & 31, wid = tid >> 5, half = tid >> 7, e = tid & 127;
+    __shared__ float qk[GK + GN * GK], vs[GN][GV], red[GN + 1][FG][GV], l2s[16], gn_s[2];
+
+    const size_t sh = sbase(m, sg, sstride, 0) + (size_t)h * GK * GV;
+    float s[FI];
+#pragma unroll
+    for (int ii = 0; ii < FI; ii++)
+        s[ii] = sload<ST>(S, sh + (size_t)(i0 + ii) * GV + j);
+
+    float* ct0 = tail + sbase(m, sg, cstride, 0);
+    const int cA = half ? (h * GN) * GK + e : h * GK + e;
+    const int stA = half ? FGKW : FGQ;
+    const size_t oA = half ? 3 * FGQ : 0;
+    float tA0 = ct0[oA + cA], tA1 = ct0[oA + stA + cA], tA2 = ct0[oA + 2 * stA + cA];
+    const float4 wA = ((const float4*)(half ? ck : cq))[cA];
+
+    const int cB = (h * GN + (half ? 2 : 1)) * GK + e;
+    float tB0 = ct0[3 * FGQ + cB], tB1 = ct0[3 * FGQ + FGKW + cB], tB2 = ct0[3 * FGQ + 2 * FGKW + cB];
+    const float4 wB = ((const float4*)ck)[cB];
+
+    const int cV = (h * GN + g) * GV + j;
+    const size_t oV = 3 * (FGQ + FGKW);
+    float tV0 = 0.f, tV1 = 0.f, tV2 = 0.f;
+    float4 wV = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (g < GN) {
+        tV0 = ct0[oV + cV];
+        tV1 = ct0[oV + FGVW + cV];
+        tV2 = ct0[oV + 2 * FGVW + cV];
+        wV = ((const float4*)cv)[cV];
+    }
+
+    const float scale = rsqrtf((float)GK), ea = expf(A_log[h]), db = dtb[h];
+    for (int t = ts; t < te; t++) {
+        // conv4 + SiLU for q, k[0..2], v[0..2]
+        const float inA = (half ? k : q)[(size_t)t * stA + cA];
+        const float oA_val = wA.x * tA0 + wA.y * tA1 + wA.z * tA2 + wA.w * inA;
+        tA0 = tA1;
+        tA1 = tA2;
+        tA2 = inA;
+        const float sA = oA_val * sigm(oA_val);
+
+        const float inB = k[(size_t)t * FGKW + cB];
+        const float oB_val = wB.x * tB0 + wB.y * tB1 + wB.z * tB2 + wB.w * inB;
+        tB0 = tB1;
+        tB1 = tB2;
+        tB2 = inB;
+        const float sB = oB_val * sigm(oB_val);
+
+        const float wsA = warp_sum(sA * sA), wsB = warp_sum(sB * sB);
+        if (!lane) {
+            l2s[wid] = wsA;
+            l2s[8 + wid] = wsB;
+        }
+        if (g < GN) {
+            const float inV = v[(size_t)t * FGVW + cV];
+            const float oV_val = wV.x * tV0 + wV.y * tV1 + wV.z * tV2 + wV.w * inV;
+            tV0 = tV1;
+            tV1 = tV2;
+            tV2 = inV;
+            vs[g][j] = oV_val * sigm(oV_val);
+        }
+        __syncthreads();
+
+        // L2 head norm into qk[0..511]: [q | k0 | k1 | k2]
+        const int w0 = half * 4;
+        const float nA = rsqrtf((l2s[w0] + l2s[w0 + 1] + l2s[w0 + 2] + l2s[w0 + 3]) + 1e-6f);
+        const float nB = rsqrtf((l2s[8 + w0] + l2s[8 + w0 + 1] + l2s[8 + w0 + 2] + l2s[8 + w0 + 3]) + 1e-6f);
+        qk[half * GK + e] = sA * nA;
+        qk[(2 + half) * GK + e] = sB * nB;
+        __syncthreads();
+
+        // 3 Householder delta steps (decay before step 0)
+        const float xa = a[(size_t)t * GH + h] + db;
+        const float decay = expf(-ea * (xa > 20.f ? xa : log1pf(expf(xa))));
+#pragma unroll
+        for (int x = 0; x < GN; x++) {
+            const float* ks = qk + (1 + x) * GK;
+            const float beta = sigm(b[((size_t)t * GH + h) * GN + x]);
+            float mem = 0.f;
+#pragma unroll
+            for (int ii = 0; ii < FI; ii++) {
+                if (!x)
+                    s[ii] *= decay;
+                mem += s[ii] * ks[i0 + ii];
+            }
+            red[x][g][j] = mem;
+            __syncthreads();
+            mem = red[x][0][j] + red[x][1][j] + red[x][2][j] + red[x][3][j];
+            const float err = (vs[x][j] - mem) * beta;
+#pragma unroll
+            for (int ii = 0; ii < FI; ii++)
+                s[ii] += ks[i0 + ii] * err;
+        }
+
+        // output, gated RMSNorm_64, and optional quant32
+        float o = 0.f;
+#pragma unroll
+        for (int ii = 0; ii < FI; ii++)
+            o += s[ii] * qk[i0 + ii];
+        red[GN][g][j] = o;
+        __syncthreads();
+
+        float xv = 0.f;
+        const size_t oi = ((size_t)t * GH + h) * GV + j;
+        if (!g) {
+            const float ov = (red[GN][0][j] + red[GN][1][j] + red[GN][2][j] + red[GN][3][j]) * scale;
+            const float zv = z[oi];
+            xv = ov * zv * sigm(zv);
+            const float ss = warp_sum(xv * xv);
+            if (!lane)
+                gn_s[wid] = ss;
+        }
+        __syncthreads();
+        if (!g) {
+            const float rs = rsqrtf((gn_s[0] + gn_s[1]) / GV + eps);
+            const float yv = xv * rs * onorm[h * GV + j];
+            if (QUANT)
+                quant32(yv, oi, aq, as);
+            else
+                y[oi] = yv;
+        }
+
+        if (const int c = ckpt_ahead(m, sg, t)) {
+            const size_t sk = sbase(m, sg, sstride, c) + (size_t)h * GK * GV;
+#pragma unroll
+            for (int ii = 0; ii < FI; ii++)
+                sstore<ST>(S, sk + (size_t)(i0 + ii) * GV + j, s[ii]);
+            float* ctk = tail + sbase(m, sg, cstride, c);
+            ctk[oA + cA] = tA0;
+            ctk[oA + stA + cA] = tA1;
+            ctk[oA + 2 * stA + cA] = tA2;
+            ctk[3 * FGQ + cB] = tB0;
+            ctk[3 * FGQ + FGKW + cB] = tB1;
+            ctk[3 * FGQ + 2 * FGKW + cB] = tB2;
+            if (g < GN) {
+                ctk[oV + cV] = tV0;
+                ctk[oV + FGVW + cV] = tV1;
+                ctk[oV + 2 * FGVW + cV] = tV2;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int ii = 0; ii < FI; ii++)
+        sstore<ST>(S, sh + (size_t)(i0 + ii) * GV + j, s[ii]);
+    ct0[oA + cA] = tA0;
+    ct0[oA + stA + cA] = tA1;
+    ct0[oA + 2 * stA + cA] = tA2;
+    ct0[3 * FGQ + cB] = tB0;
+    ct0[3 * FGQ + FGKW + cB] = tB1;
+    ct0[3 * FGQ + 2 * FGKW + cB] = tB2;
+    if (g < GN) {
+        ct0[oV + cV] = tV0;
+        ct0[oV + FGVW + cV] = tV1;
+        ct0[oV + 2 * FGVW + cV] = tV2;
+    }
+}
+
+// Two F32 projections W1[N1][K] and W2[N2][K] over X[M][K] in one launch (M <= 8, K % 4 == 0), one block per row
+template <int MR>
+__global__ void __launch_bounds__(256)
+k_gemvf2(const float* __restrict__ W1, int N1, float* __restrict__ Y1, const float* __restrict__ W2, int N2, float* __restrict__ Y2,
+         const float* __restrict__ X, int M, int K) {
+    const int r = blockIdx.x, K4 = K >> 2;
+    const bool second = r >= N1;
+    const int row = second ? r - N1 : r;
+    const float4* wr = (const float4*)((second ? W2 : W1) + (size_t)row * K);
+    float acc[MR] = {};
+    for (int k = threadIdx.x; k < K4; k += 256) {
+        const float4 w = wr[k];
+#pragma unroll
+        for (int m = 0; m < MR; m++) {
+            const int rm = m < M ? m : 0;
+            const float4 x = ((const float4*)(X + (size_t)rm * K))[k];
+            acc[m] += w.x * x.x + w.y * x.y + w.z * x.z + w.w * x.w;
+        }
+    }
+
+    __shared__ float s[MR][8];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+#pragma unroll
+    for (int m = 0; m < MR; m++) {
+        const float v = warp_sum(acc[m]);
+        if (!lane)
+            s[m][wid] = v;
+    }
+    __syncthreads();
+    if (threadIdx.x < M) {
+        const int m = threadIdx.x;
+        float sum = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++)
+            sum += s[m][i];
+        (second ? Y2 : Y1)[(size_t)m * (second ? N2 : N1) + row] = sum;
+    }
 }
 
 // ---- sparse MQA
@@ -794,6 +1061,20 @@ __global__ void k_layernorm(const float* x, const float* w, const float* b, floa
         y[(size_t)blockIdx.x * n + i] = (r[i] - mean) * rs * w[i] + b[i];
 }
 
+__global__ void k_layernorm_quant(const float* x, const float* w, const float* b, int8_t* aq, float* as, int n, float eps) {
+    const float* r = x + (size_t)blockIdx.x * n;
+    float s = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        s += r[i];
+    const float mean = block_sum(s) / n;
+    float v = 0;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        v += (r[i] - mean) * (r[i] - mean);
+    const float rs = rsqrtf(block_sum(v) / n + eps);
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        quant32((r[i] - mean) * rs * w[i] + b[i], (size_t)blockIdx.x * n + i, aq, as);
+}
+
 // ---- FFN
 
 // a warp per token, 16 experts a lane
@@ -922,6 +1203,21 @@ __global__ void k_relu2(const float* x, float* h, size_t n, float c) {
     }
 }
 
+__global__ void __launch_bounds__(256) k_relu2_quant(const float* __restrict__ x, int8_t* __restrict__ aq, float* __restrict__ as, size_t n,
+                                                     float c) {
+    const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
+    if (i >= n)
+        return;
+
+    const float xi = x[i];
+    float h = 0.f;
+    if (xi > 0.f) {
+        const float r = c * tanhf(xi / c);
+        h = r * r;
+    }
+    quant32(h, i, aq, as);
+}
+
 __global__ void k_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T) {
     const size_t i = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     if (i >= (size_t)T * DL)
@@ -957,6 +1253,25 @@ __global__ void k_latent_norm(const float* yg, const float* yr, const int* nmiss
     }
 }
 
+__global__ void k_latent_norm_quant(const float* yg, const float* yr, const int* nmiss, const float* w, float eps, int8_t* aq, float* as) {
+    const int t = blockIdx.x;
+    const bool miss = *nmiss;
+    float y[DL / 256], ss = 0;
+#pragma unroll
+    for (int k = 0; k < DL / 256; k++) {
+        const size_t i = (size_t)t * DL + threadIdx.x + k * 256;
+        y[k] = (yg ? yg[i] : 0.f) + (miss ? yr[i] : 0.f);
+        ss += y[k] * y[k];
+    }
+
+    const float rs = rsqrtf(block_sum(ss) / DL + eps);
+#pragma unroll
+    for (int k = 0; k < DL / 256; k++) {
+        const int i = threadIdx.x + k * 256;
+        quant32(y[k] * rs * w[i], (size_t)t * DL + i, aq, as);
+    }
+}
+
 // ---- MTP
 
 // a block a row: Q8_0 blocks of 32 (an f16 scale, 32 int8), 34 bytes each
@@ -972,6 +1287,13 @@ __global__ void k_embed_q8(const uint8_t* tab, const int* ids, float* out) {
 
 void m5n_read(const float* R, const float* lg, const float* w, float eps, float* out, int T, cudaStream_t st) {
     cu_launch(k_read, T, 256, 0, st, R, (const int*)nullptr, lg, w, eps, out);
+}
+
+void m5n_read_quant(const float* R, const float* lg, const float* w, float eps, float* out, int8_t* aq, float* as, int T, cudaStream_t st) {
+    if (out)
+        cu_launch(k_read_quant<true>, T, 256, 0, st, R, lg, w, eps, out, aq, as);
+    else
+        cu_launch(k_read_quant<false>, T, 256, 0, st, R, lg, w, eps, out, aq, as);
 }
 
 void m5n_read_rows(const float* R, const int* idx, const float* lg, const float* w, float eps, float* out, int n, cudaStream_t st) {
@@ -995,6 +1317,54 @@ void m5n_gdp(const float* q, const float* k, const float* v, const float* a, con
 
 void m5n_gate_norm(const float* o, const float* z, const float* w, float eps, float* y, int T, cudaStream_t st) {
     cu_launch(k_gate_norm, blocks((size_t)T * GH, 8), 256, 0, st, o, z, w, eps, y, T * GH);
+}
+
+void m5n_gate_norm_quant(const float* o, const float* z, const float* w, float eps, int8_t* aq, float* as, int T, cudaStream_t st) {
+    cu_launch(k_gate_norm_quant, blocks((size_t)T * GH, 8), 256, 0, st, o, z, w, eps, aq, as, T * GH);
+}
+
+template <bool QUANT>
+static void gdp_fused_q(const float* q, const float* k, const float* v, const float* a, const float* b, const float* z, const float* cq,
+                        const float* ck, const float* cv, const float* A_log, const float* dtb, const float* onorm, float eps, float* tail,
+                        size_t cstride, void* S, int sfmt, size_t sstride, float* y, int8_t* aq, float* as, int T, const Meta* m,
+                        cudaStream_t st) {
+    const dim3 g(GH, segs(T));
+    if (sfmt == 1)
+        cu_launch(k_gdp_fused<1, QUANT>, g, 256, 0, st, q, k, v, a, b, z, cq, ck, cv, A_log, dtb, onorm, eps, tail, cstride, S, sstride, y,
+                  aq, as, m);
+    else if (sfmt == 2)
+        cu_launch(k_gdp_fused<2, QUANT>, g, 256, 0, st, q, k, v, a, b, z, cq, ck, cv, A_log, dtb, onorm, eps, tail, cstride, S, sstride, y,
+                  aq, as, m);
+    else
+        cu_launch(k_gdp_fused<0, QUANT>, g, 256, 0, st, q, k, v, a, b, z, cq, ck, cv, A_log, dtb, onorm, eps, tail, cstride, S, sstride, y,
+                  aq, as, m);
+}
+
+void m5n_gdp_fused(const float* q, const float* k, const float* v, const float* a, const float* b, const float* z, const float* cq,
+                   const float* ck, const float* cv, const float* A_log, const float* dtb, const float* onorm, float eps, float* tail,
+                   size_t cstride, void* S, int sfmt, size_t sstride, float* y, int8_t* aq, float* as, int T, const Meta* m,
+                   cudaStream_t st) {
+    if (aq)
+        gdp_fused_q<true>(q, k, v, a, b, z, cq, ck, cv, A_log, dtb, onorm, eps, tail, cstride, S, sfmt, sstride, y, aq, as, T, m, st);
+    else
+        gdp_fused_q<false>(q, k, v, a, b, z, cq, ck, cv, A_log, dtb, onorm, eps, tail, cstride, S, sfmt, sstride, y, aq, as, T, m, st);
+}
+
+void m5n_gemvf2(const float* W1, int N1, float* Y1, const float* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st) {
+    const int n = N1 + N2;
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        const int mm = M - m0 < 8 ? M - m0 : 8;
+        const float* Xm = X + (size_t)m0 * K;
+        float *Y1m = Y1 + (size_t)m0 * N1, *Y2m = Y2 + (size_t)m0 * N2;
+        if (mm <= 1)
+            cu_launch(k_gemvf2<1>, n, 256, 0, st, W1, N1, Y1m, W2, N2, Y2m, Xm, mm, K);
+        else if (mm <= 2)
+            cu_launch(k_gemvf2<2>, n, 256, 0, st, W1, N1, Y1m, W2, N2, Y2m, Xm, mm, K);
+        else if (mm <= 4)
+            cu_launch(k_gemvf2<4>, n, 256, 0, st, W1, N1, Y1m, W2, N2, Y2m, Xm, mm, K);
+        else
+            cu_launch(k_gemvf2<8>, n, 256, 0, st, W1, N1, Y1m, W2, N2, Y2m, Xm, mm, K);
+    }
 }
 
 void m5n_kv_put(const float* k, const float* v, const float* ik, void* pages, int kvt, int T, const Meta* m, cudaStream_t st) {
@@ -1023,6 +1393,11 @@ void m5n_layernorm(const float* x, const float* w, const float* b, float* y, int
     cu_launch(k_layernorm, rows, 256, 0, st, x, w, b, y, n, eps);
 }
 
+void m5n_layernorm_quant(const float* x, const float* w, const float* b, int8_t* aq, float* as, int rows, int n, float eps,
+                         cudaStream_t st) {
+    cu_launch(k_layernorm_quant, rows, 256, 0, st, x, w, b, aq, as, n, eps);
+}
+
 void m5n_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
                int* rows, int* pos, int* nmiss, cudaStream_t st) {
     cu_launch(k_topk, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, scale, T, ids, wts);
@@ -1037,12 +1412,22 @@ void m5n_relu2(const float* x, float* h, size_t n, float c, cudaStream_t st) {
     cu_launch(k_relu2, blocks(n, 256), 256, 0, st, x, h, n, c);
 }
 
+void m5n_relu2_quant(const float* x, int8_t* aq, float* as, size_t n, float c, cudaStream_t st) {
+    if (n)
+        cu_launch(k_relu2_quant, blocks(n, 256), 256, 0, st, x, aq, as, n, c);
+}
+
 void m5n_moe_gather(const float* yd, const int* pos, const float* wts, float* yg, int T, cudaStream_t st) {
     cu_launch(k_moe_gather, blocks((size_t)T * DL, 256), 256, 0, st, yd, pos, wts, yg, T);
 }
 
 void m5n_latent_norm(const float* yg, const float* yr, const int* nmiss, const float* w, float eps, float* out, int T, cudaStream_t st) {
     cu_launch(k_latent_norm, T, 256, 0, st, yg, yr, nmiss, w, eps, out);
+}
+
+void m5n_latent_norm_quant(const float* yg, const float* yr, const int* nmiss, const float* w, float eps, int8_t* aq, float* as, int T,
+                           cudaStream_t st) {
+    cu_launch(k_latent_norm_quant, T, 256, 0, st, yg, yr, nmiss, w, eps, aq, as);
 }
 
 void m5n_embed_q8(const uint8_t* table, const int* ids, int n, float* out, cudaStream_t st) {

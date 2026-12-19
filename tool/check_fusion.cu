@@ -326,6 +326,165 @@ int main() {
             allocations.clear();
         }
 
+        // fbcu bit-identity checks: cu_gemv_multi, k_gemv_q8_k768, k_gemv_g_mxfp4_k768 (including fp4_lut4)
+        {
+            const int q8 = 10, mxfp4 = 12;   // fb::T_Q8_0, fb::T_MXFP4
+            // 1. cu_gemv_multi vs 4x cu_gemm (Q8_0, K=3072, M in {1, 2, 4})
+            const int K = 3072, Ns[4] = { 128, 256, 64, 192 };
+            const size_t ldw = (size_t)(K / 32) * 34;
+            uint8_t* W[4];
+            float *C1[4], *C2[4];
+            for (int i = 0; i < 4; i++) {
+                W[i] = alloc<uint8_t>((size_t)Ns[i] * ldw + 16);
+                vector<uint8_t> hw((size_t)Ns[i] * ldw + 16);
+                for (size_t j = 0; j < hw.size(); j++)
+                    hw[j] = (uint8_t)((j * 131 + i * 37 + (j >> 5)) & 0xff);
+                for (int r = 0; r < Ns[i]; r++)
+                    for (int b = 0; b < K / 32; b++) {
+                        uint16_t h = 0x3400 + ((r * 7 + b + i) & 0x3ff);   // valid small f16 scales
+                        memcpy(&hw[(size_t)r * ldw + b * 34], &h, 2);
+                    }
+                CK(cudaMemcpy(W[i], hw.data(), hw.size(), cudaMemcpyHostToDevice));
+                C1[i] = alloc<float>(4 * Ns[i]);
+                C2[i] = alloc<float>(4 * Ns[i]);
+            }
+            float* X = alloc<float>(4 * K);
+            fill(X, 4 * K);
+            CuAct act{ alloc<int8_t>(4 * K), alloc<float>(4 * K / 32), alloc<float>(4 * K / 16) };
+            for (int M : { 1, 2, 4 }) {
+                cu_quant(q8, X, M, K, act);
+                CuMats ms{};
+                for (int i = 0; i < 4; i++) {
+                    cu_gemm(q8, W[i], ldw, act, C1[i], M, Ns[i], K, CU_GEMV);
+                    ms.W[i] = W[i], ms.C[i] = C2[i], ms.N[i] = Ns[i];
+                }
+                CHECK(cu_gemv_multi(q8, ms, ldw, act, M, K));
+                CK(cudaStreamSynchronize(cudaStreamPerThread));
+                for (int i = 0; i < 4; i++)
+                    equal(C1[i], C2[i], (size_t)M * Ns[i]);
+            }
+
+            // 2. k_gemv_q8_k768 (N=256, N%8==0) vs fallback k_gemv<T_Q8_0> (N=260, N%8!=0) on first 256 rows
+            const int K7 = 768, N256 = 256, N260 = 260;
+            const size_t ldq = 816, ldm = 408;
+            uint8_t* Wq = alloc<uint8_t>((size_t)N260 * ldq + 16);
+            vector<uint8_t> hwq((size_t)N260 * ldq + 16);
+            for (size_t j = 0; j < hwq.size(); j++)
+                hwq[j] = (uint8_t)((j * 73 + (j >> 4)) & 0xff);
+            for (int r = 0; r < N260; r++)
+                for (int b = 0; b < 24; b++) {
+                    uint16_t h = 0x3400 + ((r * 11 + b) & 0x3ff);
+                    memcpy(&hwq[(size_t)r * ldq + b * 34], &h, 2);
+                }
+            CK(cudaMemcpy(Wq, hwq.data(), hwq.size(), cudaMemcpyHostToDevice));
+            float *Cq1 = alloc<float>(4 * N256), *Cq2 = alloc<float>(4 * N260);
+            for (int M : { 1, 2, 4 }) {
+                cu_quant(q8, X, M, K7, act);
+                cu_gemm(q8, Wq, ldq, act, Cq1, M, N256, K7, CU_GEMV);
+                cu_gemm(q8, Wq, ldq, act, Cq2, M, N260, K7, CU_GEMV);
+                CK(cudaStreamSynchronize(cudaStreamPerThread));
+                auto a = read(Cq1, (size_t)M * N256), b = read(Cq2, (size_t)M * N260);
+                for (int m = 0; m < M; m++)
+                    CHECK(!memcmp(&a[m * N256], &b[m * N260], N256 * sizeof(float)));
+            }
+
+            // 3. k_gemv_g_mxfp4_k768 (N=256, N%16==0) vs fallback k_gemv_g<T_MXFP4, 2> (N=264, N%16!=0), group sizes 1, 2, 3, 6
+            const int N264 = 264, NG = 4, Rtot = 12;
+            const size_t wstr = ((size_t)N264 * ldm + 4095) & ~(size_t)4095;
+            uint8_t* Wm = alloc<uint8_t>(NG * wstr + 16);
+            vector<uint8_t> hwm(NG * wstr + 16);
+            for (size_t j = 0; j < hwm.size(); j++)
+                hwm[j] = (uint8_t)((j * 197 + (j >> 3)) & 0xff);
+            for (int g = 0; g < NG; g++)
+                for (int r = 0; r < N264; r++)
+                    for (int b = 0; b < 24; b++)
+                        hwm[(size_t)g * wstr + (size_t)r * ldm + b * 17] = (uint8_t)(120 + ((g * 5 + r + b) & 15));
+            CK(cudaMemcpy(Wm, hwm.data(), hwm.size(), cudaMemcpyHostToDevice));
+            float* Xm = alloc<float>(Rtot * K7);
+            fill(Xm, Rtot * K7);
+            CuAct actm{ alloc<int8_t>(Rtot * K7), alloc<float>(Rtot * K7 / 32), alloc<float>(Rtot * K7 / 16) };
+            cu_quant(mxfp4, Xm, Rtot, K7, actm);
+            int h_ng = NG, h_gs[4] = { 2, 0, 3, 1 }, h_off[5] = { 0, 1, 3, 6, 12 }, h_rows[12] = { 5, 1, 9, 0, 4, 11, 2, 7, 3, 8, 6, 10 };
+            int *dng = alloc<int>(1), *dgs = alloc<int>(4), *doff = alloc<int>(5), *drows = alloc<int>(12);
+            CK(cudaMemcpy(dng, &h_ng, 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dgs, h_gs, sizeof(h_gs), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(doff, h_off, sizeof(h_off), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(drows, h_rows, sizeof(h_rows), cudaMemcpyHostToDevice));
+            float *Cm1 = alloc<float>(Rtot * N256), *Cm2 = alloc<float>(Rtot * N264);
+            cu_gemv_grouped(mxfp4, Wm, ldm, wstr, dng, dgs, doff, drows, NG, actm, Cm1, N256, K7);
+            cu_gemv_grouped(mxfp4, Wm, ldm, wstr, dng, dgs, doff, drows, NG, actm, Cm2, N264, K7);
+            CK(cudaStreamSynchronize(cudaStreamPerThread));
+            auto am = read(Cm1, (size_t)Rtot * N256), bm = read(Cm2, (size_t)Rtot * N264);
+            for (int r = 0; r < Rtot; r++)
+                CHECK(!memcmp(&am[r * N256], &bm[r * N264], N256 * sizeof(float)));
+            printf("GPU%d fbcu exact (cu_gemv_multi, k_gemv_q8_k768, k_gemv_g_mxfp4_k768)\n", device);
+            for (void* p : allocations)
+                CK(cudaFree(p));
+            allocations.clear();
+        }
+
+        // exhaustive fp4_lut4 check: all 2^16 4-nibble words (random high nibbles) through MXFP4 and NVFP4 vs host E2M1
+        {
+            static constexpr int fp4_ref[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+            const int mxfp4 = 12, nvfp4 = 13, Nf = 2048, Kf = 256;
+            vector<int8_t> haq(Kf);
+            for (int k = 0; k < Kf; k++) {
+                const int v = (k * 73 + 19) % 201 - 100;
+                haq[k] = (int8_t)(v ? v : 1);
+            }
+            vector<float> has(Kf / 16, 1.f);
+            CuAct actf{ alloc<int8_t>(Kf), alloc<float>(Kf / 16), nullptr };
+            CK(cudaMemcpy(actf.q, haq.data(), Kf, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(actf.s, has.data(), has.size() * sizeof(float), cudaMemcpyHostToDevice));
+            const size_t ldm = (size_t)(Kf / 32) * 17, ldn = (size_t)(Kf / 64) * 36;
+            vector<uint8_t> hwm((size_t)Nf * ldm, 0), hwn((size_t)Nf * ldn, 0);
+            vector<float> want_m(Nf, 0.f), want_n(Nf, 0.f);
+            uint32_t wid = 0;
+            for (int r = 0; r < Nf; r++) {
+                int dm = 0, dn = 0;
+                for (int b = 0; b < Kf / 32; b++) {
+                    uint8_t* bm = hwm.data() + (size_t)r * ldm + (size_t)b * 17;
+                    bm[0] = 128;   // E8M0 scale = 1.0
+                    const int c = b & 1, g = b >> 1;
+                    uint8_t* bn = hwn.data() + (size_t)r * ldn + (size_t)g * 36;
+                    bn[2 * c] = bn[2 * c + 1] = 0x40;   // UE4M3 scale = 1.0
+                    for (int i = 0; i < 4; i++, wid++) {
+                        const uint32_t lo = (wid & 15u) | ((wid >> 4 & 15u) << 8) | ((wid >> 8 & 15u) << 16) |
+                                            ((wid >> 12 & 15u) << 24);
+                        const uint32_t w = lo | ((wid * 2654435761u ^ 0x9e3779b9u) & 0xf0f0f0f0u);
+                        memcpy(bm + 1 + 4 * i, &w, 4);
+                        memcpy(bn + 4 + 16 * c + 4 * i, &w, 4);
+                        for (int j = 0; j < 4; j++) {
+                            const uint8_t by = (uint8_t)(w >> (8 * j));
+                            const int vl = fp4_ref[by & 15], vh = fp4_ref[by >> 4];
+                            const int idx_m = b * 32 + 4 * i + j;
+                            dm += vl * (int)haq[idx_m] + vh * (int)haq[idx_m + 16];
+                            const int h = i >> 1, idx_n = g * 64 + c * 32 + h * 16 + (i & 1) * 4 + j;
+                            dn += vl * (int)haq[idx_n] + vh * (int)haq[idx_n + 8];
+                        }
+                    }
+                }
+                want_m[r] = (float)dm;
+                want_n[r] = (float)dn;
+            }
+            uint8_t *Wm = alloc<uint8_t>(hwm.size()), *Wn = alloc<uint8_t>(hwn.size());
+            CK(cudaMemcpy(Wm, hwm.data(), hwm.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(Wn, hwn.data(), hwn.size(), cudaMemcpyHostToDevice));
+            float *Cm = alloc<float>(Nf), *Cn = alloc<float>(Nf);
+            cu_gemm(mxfp4, Wm, ldm, actf, Cm, 1, Nf, Kf, CU_GEMV);
+            cu_gemm(nvfp4, Wn, ldn, actf, Cn, 1, Nf, Kf, CU_GEMV);
+            CK(cudaStreamSynchronize(cudaStreamPerThread));
+            auto gm = read(Cm, Nf), gn = read(Cn, Nf);
+            for (int r = 0; r < Nf; r++) {
+                CHECK(gm[r] == want_m[r]);
+                CHECK(gn[r] == want_n[r]);
+            }
+            printf("GPU%d fbcu fp4_lut4 exhaustive (MXFP4 + NVFP4, 65536 words vs host E2M1)\n", device);
+            for (void* p : allocations)
+                CK(cudaFree(p));
+            allocations.clear();
+        }
+
         gr_reads(device);
         edits();
         CK(cudaStreamDestroy(st));

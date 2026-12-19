@@ -1143,7 +1143,8 @@ tokens.
   graph QFN's GDN gate projection runs beside the state update, the attention's queries, KV rows and indexer side by side,
   and the routing beside the shared expert.
 - `cuda/fbcu.cu` (fbcu): quantized GEMV (M <= 8 rows a pass, the full passes in one launch) and int8 `mma.sync` GEMM
-  over the GGUF integer formats, GPU activation quantization (`cu_quant`), the grouped expert GEMV, and the grouped
+  over the GGUF integer formats (Q8_0 and MXFP4 at K = 768 with 4 rows a warp, several Q8_0 matrices of one input in a
+  launch: `cu_gemv_multi`), GPU activation quantization (`cu_quant`), the grouped expert GEMV, and the grouped
   experts on the tensor cores for steps of 32 tokens or more (Inkling, GLM, DSF, M5N: 64; DSF's MXFP4 experts stay in GEMVs,
   no faster there at a prompt step's 4 rows an expert), which read each expert's weights once:
   an expert's rows in tiles of 64 but for its last 32 or fewer, in a tile of 32 or 16, from three lists of the step's
@@ -1170,7 +1171,9 @@ tokens.
   attention projections run side by side (decode rows, the GEMV paths), as do its message mix and attention mix, the
   routing and the experts' input quantization, and the drafter's projections. The drafter's attention splits its
   context over blocks as decode attention does.
-- `rt/m5n.cu` (`rt/m5n_ops.h`): M5N's ops, written for correctness first. The wide residual's read (a block a token)
+- `rt/m5n.cu` (`rt/m5n_ops.h`): M5N's ops (a decode step's GDP mixer in one kernel, `m5n_gdp_fused`: convolution, L2
+  norms, recurrence, gated norm and quantization; the reads, gated norm and relu2 quantize their output for fbcu). The
+  wide residual's read (a block a token)
   and write; GDP's recurrence as `k_kda`'s: a block per (head, 32 of its 64 state columns, segment), 8 groups of 32
   threads holding their 16 x 32 of the state in registers for the whole segment, a token three delta steps and its
   output; the gated norm; the step's K, V and index keys into the pages; the indexer's scores of queries past 2048
