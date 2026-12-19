@@ -619,9 +619,7 @@ struct Model {
         hids = (int*)hp(A2 * NL, "staging: hids");
         hpos = (int*)hp(A2 * NL, "staging: hpos");
         hm = (Meta*)hp(sizeof(Meta) / 4, "staging: hm");
-        stage = false;
-        for (int l = l0; l < l1; l++)
-            stage |= is_moe(l) && (int)xc->L[l].ex.size() < NE;
+        stage = any_leg();
         if (xr_bytes) {
             xrh = pinned->alloc(XRH * XRB * xr_bytes, "staging: expert stream ring", 4096);
             if (!xrh) {
@@ -651,8 +649,9 @@ struct Model {
             CK(cudaMemsetAsync(ctail + b * sC, 0, n * sC * 4, st));
     }
 
-    // ---- CUDA graphs: keys block * 8 + job (0 mixer, 1 route, 2 experts, 3 combine, 4 pre_route), the head NL * 8
-    // (6: with sampling candidates), the MTP pass mtp_key()
+    // ---- CUDA graphs: keys block * 8 + job (0 mixer, 1 route, 2 experts, 3 combine, 4 pre_route; a coalesced decode
+    // step's 5 gpu_leg, 6 the bridge before it, NL * 8 + 5 the last bridge), the head NL * 8 (6: with sampling
+    // candidates), the MTP pass mtp_key()
 
     void clear_graphs() { graphs.clear(); }
 
@@ -667,21 +666,71 @@ struct Model {
         graphs.run((uint64_t)key << 16 | T, st, f, key >= 65536 ? 65536 : key % 1024);
     }
 
+    bool has_leg(int l) const { return is_moe(l) && (int)xc->L[l].ex.size() < NE; }
+    bool any_leg() const {
+        for (int l = l0; l < l1; l++)
+            if (has_leg(l))
+                return true;
+        return false;
+    }
+
+    // a coalesced decode step (one stage, graphed, no prefill beside it): a graph from a MoE block's mixer to its
+    // resident experts when it has a CPU leg (gpu_leg), and one from its combine to the next such block (bridge)
+    void gpu_leg(int l, int T, cudaStream_t st) {
+        mixer(l, T, st);
+        route(l, T, st);
+        if (!xc->L[l].ex.empty())
+            moe(l, T, st);
+    }
+
+    void bridge(int prev_leg, int next_leg, int T, cudaStream_t st) {
+        if (prev_leg >= 0)
+            combine(prev_leg, T, st);
+        for (int l = prev_leg + 1; l < next_leg; l++) {
+            if (is_moe(l)) {   // all NE experts resident (!has_leg(l))
+                pre_route(l, T, st, false);
+                mixer(l, T, st);
+                route(l, T, st);
+                if (!xc->L[l].ex.empty())
+                    moe(l, T, st);
+                combine(l, T, st);
+            } else {
+                mixer(l, T, st);
+                if (FFNS[l] != '.') {
+                    route(l, T, st);
+                    combine(l, T, st);
+                }
+            }
+        }
+        if (next_leg < l1)
+            pre_route(next_leg, T, st, staged(T));
+    }
+
     void prepare_graphs(int T, cudaStream_t st) {
         graphs.preparing = true;
-        stage = false;
-        for (int l = l0; l < l1; l++)
-            stage |= is_moe(l) && (int)xc->L[l].ex.size() < NE;
-        for (int l = l0; l < l1; l++) {
-            if (is_moe(l))
-                run(l * 8 + 4, T, st, [&](cudaStream_t q) { pre_route(l, T, q, staged(T)); });
-            run(l * 8, T, st, [&](cudaStream_t q) { mixer(l, T, q); });
-            if (FFNS[l] == '.')
-                continue;
-            run(l * 8 + 1, T, st, [&](cudaStream_t q) { route(l, T, q); });
-            run(l * 8 + 3, T, st, [&](cudaStream_t q) { combine(l, T, q); });
-            if (!xc->L[l].ex.empty())
-                run(l * 8 + 2, T, st, [&](cudaStream_t q) { moe(l, T, q); });
+        stage = any_leg();   // (the residency may have changed since: a drain)
+        if (l0 == 0 && l1 == NL && (staged(T) || !stage)) {
+            int prev_leg = -1;
+            for (int l = 0; l < NL; l++) {
+                if (!has_leg(l))
+                    continue;
+                run(l * 8 + 6, T, st, [&, prev_leg, l](cudaStream_t q) { bridge(prev_leg, l, T, q); });
+                run(l * 8 + 5, T, st, [&, l](cudaStream_t q) { gpu_leg(l, T, q); });
+                prev_leg = l;
+            }
+            run(NL * 8 + 5, T, st, [&, prev_leg](cudaStream_t q) { bridge(prev_leg, NL, T, q); });
+        } else {
+            for (int l = l0; l < l1; l++) {
+                if (is_moe(l))
+                    run(l * 8 + 4, T, st, [&](cudaStream_t q) { pre_route(l, T, q, staged(T)); });
+                run(l * 8, T, st, [&](cudaStream_t q) { mixer(l, T, q); });
+                if (FFNS[l] == '.')
+                    continue;
+                run(l * 8 + 1, T, st, [&](cudaStream_t q) { route(l, T, q); });
+                run(l * 8 + 3, T, st, [&](cudaStream_t q) { combine(l, T, q); });
+                if (!xc->L[l].ex.empty())
+                    run(l * 8 + 2, T, st, [&](cudaStream_t q) { moe(l, T, q); });
+            }
         }
 
         if (l1 == NL && T <= LMAX) {
@@ -771,14 +820,25 @@ struct Model {
             m5n_read_quant(R, fp(lw.sr), fp(lw.short_norm), eps, qr && ql ? nullptr : xs, act.q, act.s, T, st);
         else
             m5n_read(R, fp(lw.sr), fp(lw.short_norm), eps, xs, T, st);
-        gemm(lw.router, xs, lg, T, st, nullptr, qr);
+        // the router on xs and ldown on act's quantized rows share nothing: two branches
+        const bool fork = !qr && ql && T <= MOE_T;
+        if (fork)
+            cu_mark(CU_FORK);
+        if (T <= 8 && lw.router.type == fb::T_F32 && lw.router.K == D)
+            m5n_gemvf2(fp(lw.router), lw.router.N, lg, nullptr, 0, nullptr, xs, T, D, st);
+        else
+            gemm(lw.router, xs, lg, T, st, nullptr, qr);
         const int* sl = xc->L[l].dslot;
         if (T > MOE_T) {   // the passes' plans by the map this routing saw (a promotion may patch it meanwhile)
             CK(cudaMemcpyAsync(rslot, sl, NE * 4, cudaMemcpyDeviceToDevice, st));
             sl = rslot;
         }
         m5n_route(lg, fp(lw.bias), rscale, T, ids, wts, sl, ng, gslot, goff, rows, pos, nmiss, st);
+        if (fork)
+            cu_mark(CU_BRANCH);
         gemm(lw.ldown, xs, zl, T, st, nullptr, ql);
+        if (fork)
+            cu_mark(CU_JOIN);
         if (host) {
             const size_t o = l * a2();
             const int A = T * TOPK;
@@ -810,24 +870,39 @@ struct Model {
         void* Sl = (uint8_t*)S + (size_t)gi * GS * sbytes();
         const Wt* gw[4] = { &lw.wq, &lw.wk, &lw.wv, &lw.wg };
         float* gy[4] = { gq, gk, gv, gz };
+        const bool fork = xq && lw.wq.type == fb::T_Q8_0 && lw.wk.type == fb::T_Q8_0 && lw.wv.type == fb::T_Q8_0 &&
+                          lw.wg.type == fb::T_Q8_0 && is_fl(lw.wa.type) && is_fl(lw.wb.type);
+        if (fork)
+            cu_mark(CU_FORK);
         gemm_multi(gw, gy, 4, x, T, st, xq);
+        if (fork)
+            cu_mark(CU_BRANCH);
         if (T <= 8 && lw.wa.type == fb::T_F32 && lw.wb.type == fb::T_F32 && lw.wa.K == D && lw.wb.K == D) {
             m5n_gemvf2(fp(lw.wa), lw.wa.N, ga, fp(lw.wb), lw.wb.N, gb, x, T, D, st);
         } else {
             gemm(lw.wa, x, ga, T, st);
             gemm(lw.wb, x, gb, T, st);
         }
+        if (fork)
+            cu_mark(CU_JOIN);
         const bool qwo = can_q32(lw.wo);
         if (T <= HOST_T) {
             m5n_gdp_fused(gq, gk, gv, ga, gb, gz, fp(lw.cq), fp(lw.ck), fp(lw.cv), fp(lw.alog), fp(lw.dtb), fp(lw.onorm), eps, tail, sC, Sl,
                           sfmt, sS, qwo ? nullptr : go, qwo ? act.q : nullptr, qwo ? act.s : nullptr, T, md, st);
             gemm(lw.wo, qwo ? nullptr : go, ygdp, T, st, nullptr, qwo);
         } else {
-            op_conv_silu(gq, tail, sC, fp(lw.cq), T, GQ, md, st);
-            op_conv_silu(gk, tail + 3 * GQ, sC, fp(lw.ck), T, GKW, md, st);
-            op_conv_silu(gv, tail + 3 * (GQ + GKW), sC, fp(lw.cv), T, GVW, md, st);
-            op_l2heads(gq, T, GQ, GH, GK, st);
-            op_l2heads(gk, T, GKW, GH * GN, GK, st);
+            if (T >= 64) {
+                // x is dead between wb and m5n_gdp (go = x), and T2 * D >= 6 * ceil(T / 64) * GKW for all T >= 64
+                m5n_conv_silu_par(gq, tail, sC, fp(lw.cq), x, T, GQ, md, st);
+                m5n_conv_silu_par(gk, tail + 3 * GQ, sC, fp(lw.ck), x, T, GKW, md, st);
+                op_conv_silu(gv, tail + 3 * (GQ + GKW), sC, fp(lw.cv), T, GVW, md, st);
+            } else {
+                op_conv_silu(gq, tail, sC, fp(lw.cq), T, GQ, md, st);
+                op_conv_silu(gk, tail + 3 * GQ, sC, fp(lw.ck), T, GKW, md, st);
+                op_conv_silu(gv, tail + 3 * (GQ + GKW), sC, fp(lw.cv), T, GVW, md, st);
+                op_l2heads(gq, T, GQ, GH, GK, st);
+                op_l2heads(gk, T, GKW, GH * GN, GK, st);
+            }
             m5n_gdp(gq, gk, gv, ga, gb, fp(lw.alog), fp(lw.dtb), Sl, sfmt, sS, go, T, md, st);
             if (qwo) {
                 m5n_gate_norm_quant(go, gz, fp(lw.onorm), eps, act.q, act.s, T, st);
@@ -847,10 +922,25 @@ struct Model {
         void* pg = pages(l);
         const Wt* aw[4] = { &lw.q, &lw.k, &lw.v, &lw.ik };
         float* ay[4] = { q, kk, vv, ikb };
+        const bool fork_iw =
+            xq && lw.q.type == fb::T_Q8_0 && lw.k.type == fb::T_Q8_0 && lw.v.type == fb::T_Q8_0 && lw.ik.type == fb::T_Q8_0;
+        if (fork_iw)
+            cu_mark(CU_FORK);
         gemm_multi(aw, ay, 4, x, T, st, xq);
+        if (fork_iw)
+            cu_mark(CU_BRANCH);
+        if (T <= 8)
+            m5n_gemvf2(lw.iw, IH, iwt, nullptr, 0, nullptr, x, T, D, st);
+        else
+            op_gemvf(lw.iw, 0, x, iwt, T, IH, D, st, 1024);
+        if (fork_iw)
+            cu_mark(CU_JOIN);
+
+        // kv_put and iq projection are disjoint once gemm_multi is done with act.q/s
+        cu_mark(CU_FORK);
         m5n_layernorm(ikb, fp(lw.ikn_w), fp(lw.ikn_b), ikb, T, ID, leps, st);
         m5n_kv_put(kk, vv, ikb, pg, kvt, T, md, st);
-
+        cu_mark(CU_BRANCH);
         // the indexer's picks of the queries past 2048 positions
         if (can_q32(lw.iq)) {
             m5n_layernorm_quant(x, fp(lw.iqn_w), fp(lw.iqn_b), act.q, act.s, T, D, leps, st);
@@ -859,7 +949,7 @@ struct Model {
             m5n_layernorm(x, fp(lw.iqn_w), fp(lw.iqn_b), xn, T, D, leps, st);
             gemm(lw.iq, xn, iq, T, st);
         }
-        op_gemvf(lw.iw, 0, x, iwt, T, IH, D, st, 1024);
+        cu_mark(CU_JOIN);
         // a step past the graphs (T > graph_max) knows its last position: score rows of icap, QC * CTX / icap queries a pass
         const int cap = T > graph_max && icap > 0 && icap < CTX ? icap : CTX, qc = std::max(QC, (int)((size_t)QC * CTX / cap));
         for (int t0 = 0; t0 < T; t0 += qc) {
@@ -2058,8 +2148,51 @@ struct Pipe {
         for (const Seg& g : sg)
             icap = std::max(icap, g.p0 + (int)g.tok.size());
         icap = (icap + 31) & ~31;   // (score rows on 128-byte lines)
+
+        // a decode step of one stage, graphed, no prefill beside it: coalesced (Model::gpu_leg and bridge)
+        const bool coal = stages.size() == 1 && T <= m0->graph_max && !after && !sig && !(m0->xrd && s->prefill >= m0->xc->min_prefill) &&
+                          (m0->staged(T) || !m0->stage);
         Job* last_routing = nullptr;
-        for (int l = 0; l < NL; l++) {
+        if (coal) {
+            Model* m = stages[0];
+            int nw = 0;
+            for (CpuLane* c : m->xc->lane)
+                nw += c->workers;
+            int prev_leg = -1;
+            Job* prev_cpu = nullptr;
+            for (int l = 0; l < NL; l++) {
+                if (is_moe(l) && !m->has_leg(l)) {
+                    m->xc->n_hit += T * TOPK;
+                    m->xc->n_all += T * TOPK;
+                }
+                if (!m->has_leg(l))
+                    continue;
+                Job* br = gpu(*m, prev_leg < 0 ? K_ROUTE : K_COMBINE, prev_leg < 0 ? l : prev_leg, [m, prev_leg, l, T](cudaStream_t q) {
+                    m->run(l * 8 + 6, T, q, [=](cudaStream_t sq) { m->bridge(prev_leg, l, T, sq); });
+                });
+                enter(m, br);
+                edge(prev, br);
+                if (prev_cpu)
+                    edge(prev_cpu, br);
+                auto mo = make_shared<Model::Moe>();
+                prev_cpu = cpu_experts(s, m, mo, l, T, br, [=] { m->routing(*mo, l, T, nw, m->xc->tail && !s->prefill); });
+                Job* gl = gpu(*m, K_QSA, l, [m, l, T](cudaStream_t q) {
+                    m->run(l * 8 + 5, T, q, [=](cudaStream_t sq) { m->gpu_leg(l, T, sq); });
+                });
+                edge(br, gl);
+                prev = gl;
+                prev_leg = l;
+            }
+            Job* end = gpu(*m, prev_leg < 0 ? K_QSA : K_COMBINE, prev_leg < 0 ? NL - 1 : prev_leg, [m, prev_leg, T](cudaStream_t q) {
+                m->run(NL * 8 + 5, T, q, [=](cudaStream_t sq) { m->bridge(prev_leg, NL, T, sq); });
+            });
+            enter(m, end);
+            edge(prev, end);
+            if (prev_cpu)
+                edge(prev_cpu, end);
+            prev = end;
+        }
+        for (int l = 0; !coal && l < NL; l++) {
             Model* m = &at(l);
 
             // stage boundary: the residual through this stage's pinned staging, bf16 packed into the stages' half scratch

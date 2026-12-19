@@ -417,9 +417,32 @@ int main() {
             auto am = read(Cm1, (size_t)Rtot * N256), bm = read(Cm2, (size_t)Rtot * N264);
             for (int r = 0; r < Rtot; r++)
                 CHECK(!memcmp(&am[r * N256], &bm[r * N264], N256 * sizeof(float)));
-            printf("GPU%d fbcu exact (cu_gemv_multi, k_gemv_q8_k768, k_gemv_g_mxfp4_k768)\n", device);
+            // 4. k_gemv_g_mxfp4_k4096 (N=256, N%8==0) vs fallback k_gemv_g<T_MXFP4, 1> (N=260, N%8!=0)
+            const int K4 = 4096;
+            const size_t ldm4 = 2176, wstr4 = ((size_t)N260 * ldm4 + 4095) & ~(size_t)4095;
+            uint8_t* Wm4 = alloc<uint8_t>(NG * wstr4 + 16);
+            vector<uint8_t> hwm4(NG * wstr4 + 16);
+            for (size_t j = 0; j < hwm4.size(); j++)
+                hwm4[j] = (uint8_t)((j * 179 + (j >> 4)) & 0xff);
+            for (int g = 0; g < NG; g++)
+                for (int r = 0; r < N260; r++)
+                    for (int b = 0; b < 128; b++)
+                        hwm4[(size_t)g * wstr4 + (size_t)r * ldm4 + b * 17] = (uint8_t)(120 + ((g * 3 + r + b) & 15));
+            CK(cudaMemcpy(Wm4, hwm4.data(), hwm4.size(), cudaMemcpyHostToDevice));
+            float* Xm4 = alloc<float>(Rtot * K4);
+            fill(Xm4, Rtot * K4);
+            CuAct actm4{ alloc<int8_t>(Rtot * K4), alloc<float>(Rtot * K4 / 32), alloc<float>(Rtot * K4 / 16) };
+            cu_quant(mxfp4, Xm4, Rtot, K4, actm4);
+            float *Cm4a = alloc<float>(Rtot * N256), *Cm4b = alloc<float>(Rtot * N260);
+            cu_gemv_grouped(mxfp4, Wm4, ldm4, wstr4, dng, dgs, doff, nullptr, NG, actm4, Cm4a, N256, K4);
+            cu_gemv_grouped(mxfp4, Wm4, ldm4, wstr4, dng, dgs, doff, nullptr, NG, actm4, Cm4b, N260, K4);
+            CK(cudaStreamSynchronize(cudaStreamPerThread));
+            auto am4 = read(Cm4a, (size_t)Rtot * N256), bm4 = read(Cm4b, (size_t)Rtot * N260);
+            for (int r = 0; r < Rtot; r++)
+                CHECK(!memcmp(&am4[r * N256], &bm4[r * N260], N256 * sizeof(float)));
+            printf("GPU%d fbcu exact (cu_gemv_multi, k_gemv_q8_k768, k_gemv_g_mxfp4_k768/k4096)\n", device);
 
-            // 4. MXFP4 grouped MMA: bit-identical whether gmax is the group count (10) or a looser bound (20), and matches
+            // 5. MXFP4 grouped MMA: bit-identical whether gmax is the group count (10) or a looser bound (20), and matches
             // cu_gemv_grouped across group sizes {5, 16, 17, 32, 33, 64, 65, 130, 150, 175}
             const int NGm = 10, gm_sz[10] = { 5, 16, 17, 32, 33, 64, 65, 130, 150, 175 };
             int gm_off[11] = { 0 }, gm_gs[10] = { 3, 7, 1, 5, 0, 6, 2, 4, 9, 8 };

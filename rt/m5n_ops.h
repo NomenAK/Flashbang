@@ -33,6 +33,10 @@ void m5n_gdp_fused(const float* q, const float* k, const float* v, const float* 
                    cudaStream_t st);
 // two F32 GEMVs W1[N1][K] and W2[N2][K] over the same X[M][K] in one launch (M <= 8, K % 4 == 0): GDP decay + beta
 void m5n_gemvf2(const float* W1, int N1, float* Y1, const float* W2, int N2, float* Y2, const float* X, int M, int K, cudaStream_t st);
+// prefill parallel-in-T conv4 + SiLU with the L2 head norm over 128 channels fused (q and k), bit-identical to
+// op_conv_silu + op_l2heads. C % 128 == 0; tmp needs at least 6 * ceil(T / 64) * C floats (x suffices for T >= 64, C <= 3*D)
+void m5n_conv_silu_par(float* x, float* tail, size_t tstride, const float* w, float* tmp, int T, int C, const Meta* m,
+                       cudaStream_t st);
 
 // ---- sparse MQA: 16 heads of 256 over one K and one V head, no positional encoding, scores / 16
 // a layer's page: [KP][K 256 | V 256], then [KP][index key 128], format kvt (rt/ops.h KV_*)
