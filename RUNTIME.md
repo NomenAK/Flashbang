@@ -687,8 +687,9 @@ State: a slot holds each GDP block's state (24 x 128 x 64) and convolution tails
 the convolution, f32) in QFN's buffers; a KV page holds each attention block's K, V and index keys of its 128 positions,
 then the MTP layer's (no e4m3: `kv_format` e4m3 is f16 here). Any block may start a stage.
 
-The pipeline is GLM's (`rt/m5n.h` follows `rt/glm.h`): stages by block range; a block's jobs: mixer (with the shortcut
-read), route (the FFN's read, routing, the latent's input, the shared expert; a dense block's FFN), experts, combine
+The pipeline is GLM's (`rt/m5n.h` follows `rt/glm.h`): stages by block range; a block's jobs: pre_route (a MoE block's
+shortcut read, routing and the latent's input, ahead of the mixer), mixer, route (the FFN's read, the shared expert; a
+dense block's FFN), experts, combine
 (the latent's norm and projection up, the write); waves, the tensor cores for the resident experts from 64 tokens a step
 and the longer steps where the GPUs hold the whole model as GLM's (2.5). Unlike GLM's: a read or a write is one kernel
 with constant gates, nothing a token computes (`m5n_read`, `m5n_write`); a MoE block reads the residual twice before its
@@ -786,8 +787,9 @@ mixer L+1 ...
 - No misses (every expert resident in that layer): no CPU leg at all. Otherwise the combine waits on the CPU sum
   (a completion edge; with no actual misses that step it completes as soon as the routing lands).
 - Steps of up to `HOST_T` (16) tokens have no d2h copy: the route graph's routing branch ends with a kernel that writes
-  the routing and `xf` into the mapped staging, and the CPU leg starts when the route job's event completes. Every
-  layer's route graph does it where any expert is on the CPU, so one graph a shape serves whatever the residency.
+  the routing and `xf` into the mapped staging (M5N: its pre_route job, ahead of the mixer), and the CPU leg starts when
+  the route job's event completes. Every layer's route graph does it where any expert is on the CPU, so one graph a
+  shape serves whatever the residency.
 - A domain's experts in its DRAM cache start as soon as the routing lands, each missed one when its read is done,
   so the reads overlap the CPU's work (GLM, DeepSeek and M5N the same).
 - CPU experts are dealt to domains by `expert % domains`, largest first. With enough experts each work item runs a

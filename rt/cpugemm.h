@@ -112,8 +112,8 @@ template <class Q> size_t quantize(int wt, const float* X, int M, int K, vector<
     return lda;
 }
 
-// Y[m][n] = A[m] . W[n] for n < N (a multiple of g_reg.unit), A the M rows quantize made
-inline void run(int wt, const uint8_t* W, size_t ldw, const uint8_t* A, size_t lda, int M, int K, float* Y, int N) {
+// Y[m][n] = A[m] . W[n] for n < N (a multiple of g_reg.unit), A the M rows quantize made; ldc: output row stride in bytes (0: N * 4)
+inline void run(int wt, const uint8_t* W, size_t ldw, const uint8_t* A, size_t lda, int M, int K, float* Y, int N, size_t ldc = 0) {
     const int at = act_type(wt, K);
     const fb::Kernel* k = g_reg.pick(wt, at, M, K);
     if (!k) {
@@ -130,7 +130,7 @@ inline void run(int wt, const uint8_t* W, size_t ldw, const uint8_t* A, size_t l
     g.W = W;
     g.ldw = ldw;
     g.C = (uint8_t*)Y;
-    g.ldc = (size_t)N * 4;
+    g.ldc = ldc ? ldc : (size_t)N * 4;
     g.out = fb::T_F32;
     g.nb = N % 64 == 0 ? 64 : N % 32 == 0 ? 32 : 16;
     g.n0 = 0;   // every column and row, on this thread
