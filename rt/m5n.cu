@@ -859,7 +859,6 @@ __global__ void k_topk(const float* lg, const float* b, float scale, int T, int*
 __global__ void __launch_bounds__(NE) k_moe_plan(const int* ids, const int* slot, int n, int* ng, int* gslot, int* off, int* rows, int* pos,
                                                  int* nmiss) {
     __shared__ int cnt[NE], sc[NE], base[NE], miss;
-    __shared__ short ex[MTX * MK];   // the assignment's expert if resident, else -1
     const int e = threadIdx.x;
     cnt[e] = 0;
     if (!e)
@@ -868,7 +867,6 @@ __global__ void __launch_bounds__(NE) k_moe_plan(const int* ids, const int* slot
     for (int i = e; i < n; i += NE) {
         const int x = ids[i];
         const bool res = slot[x] >= 0;
-        ex[i] = res ? x : -1;
         atomicAdd(res ? &cnt[x] : &miss, 1);
     }
 
@@ -901,7 +899,7 @@ __global__ void __launch_bounds__(NE) k_moe_plan(const int* ids, const int* slot
         return;
 
     for (int c = 0; c < n; c += 32) {
-        const int i = c + e, x = i < n ? ex[i] : -1;
+        const int i = c + e, x = i < n && slot[ids[i]] >= 0 ? ids[i] : -1;   // the assignment's expert if resident, else -1
         const unsigned peers = __match_any_sync(0xffffffffu, x < 0 ? NE + e : x);
         const int p = x < 0 ? -1 : base[x] + __popc(peers & ((1u << e) - 1));
         __syncwarp();
@@ -1028,6 +1026,10 @@ void m5n_layernorm(const float* x, const float* w, const float* b, float* y, int
 void m5n_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
                int* rows, int* pos, int* nmiss, cudaStream_t st) {
     cu_launch(k_topk, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, scale, T, ids, wts);
+    cu_launch(k_moe_plan, 1, NE, 0, st, ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
+}
+
+void m5n_moe_plan(const int* ids, const int* slot, int T, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss, cudaStream_t st) {
     cu_launch(k_moe_plan, 1, NE, 0, st, ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
 }
 

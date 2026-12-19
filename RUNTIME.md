@@ -638,7 +638,7 @@ Mistral 5 Nano (mistralai/NemoChonk-Nano-95B-A7B-Preview at 9cd610c3, which Mist
 3072, vocab 262144, native context 1048576, no positions in any layer. No GGUF of it exists that llama.cpp reads, so
 `tool/m5n_pack.py` converts Mistral's consolidated checkpoint (its 72 sublayers become 40 blocks of a mixer and the FFN
 after it, if any). Routed experts 27.6 GiB at Q2 (28 MoE blocks, 512 each): as GLM's, the hottest are resident and the
-misses run on the CPU.
+misses run on the CPU (`expert_policy hybrid`: a long prompt step's misses of many rows through the GPU, 6.3).
 
 ```
 S_s = E[tok] for s in 0..2                                        the wide residual: 3 streams of 3072 a token
@@ -691,7 +691,8 @@ The pipeline is GLM's (`rt/m5n.h` follows `rt/glm.h`): stages by block range; a 
 shortcut read, routing and the latent's input, ahead of the mixer), mixer, route (the FFN's read, the shared expert; a
 dense block's FFN), experts, combine
 (the latent's norm and projection up, the write); waves, the tensor cores for the resident experts from 64 tokens a step
-and the longer steps where the GPUs hold the whole model as GLM's (2.5). Unlike GLM's: a read or a write is one kernel
+and the longer steps as GLM's (2.5), up to 4096 tokens (`step_tokens`), its GPU experts in passes of 1024 tokens
+with the routing's slot map of the step. Unlike GLM's: a read or a write is one kernel
 with constant gates, nothing a token computes (`m5n_read`, `m5n_write`); a MoE block reads the residual twice before its
 mixer, so the router and routed experts take the block's input, beside the mixer, and only the shared expert its output;
 a block without an FFN is a mixer job alone; the CPU legs move the 768-wide latent, not the width (`zl` out, the misses'
@@ -1033,6 +1034,10 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   93.6% of 1536, GLM Q2 84.8 and 86.3% of 512, Flash Next Q3 95.0 and 99.0% of 200.
 - **upload / hybrid**: misses are uploaded on demand into LRU slots (hybrid: only for steps with a prompt segment of
   at least `expert_upload_min` tokens). `expert_upload_rows` / `expert_prefill_rows` leave thin misses on the CPU.
+  M5N's hybrid streams instead: a step of at least `expert_upload_min` prompt tokens sends its misses of at least
+  `expert_prefill_rows` rows through a ring of 4 parts of 8 bundle slots in VRAM (batched direct reads into pinned
+  slots, through the DRAM cache), which the GPU runs as resident experts while the CPU takes the rest; promotions stay
+  on.
   `expert_host_copies` keeps uploaded bundles in DRAM so evictions need no d2h copy. Promotions are off.
 - **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (M5N's, without a gate, `[up | down]`;
   `expert_dram_mib` split evenly; -1, the

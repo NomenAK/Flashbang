@@ -28,7 +28,7 @@ using Flash = Shape<2560, 32, 8, 7680, false, 4>;   // incoai's for Qwen3.8 Flas
 using A3B = Shape<2048, 16, 2, 6144, true>;         // RadixArk's for Qwen4 35B A3B
 using D27 = Shape<5120, 32, 8, 17408, false>;       // z-lab's for Qwen3.8 27B
 using Mg = Shape<6656, 32, 8, 19968, false>;        // Meta's for Muse Glimmer 1.5
-using Glm = Shape<4096, 32, 8, 12288, false, 4, MTX, MSX>;   // incoai's for GLM 5.3 Flash
+using Glm = Shape<4096, 32, 8, 12288, false, 4, 1024, MSX>;   // incoai's for GLM 5.3 Flash
 }
 
 // x (T rows of TB branches of D), the branches' mean, into the taps' slot k: taps[t][k] (rows of NT D)

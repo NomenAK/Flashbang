@@ -48,6 +48,8 @@ void m5n_layernorm(const float* x, const float* w, const float* b, float* y, int
 // misses counted in nmiss for the CPU)
 void m5n_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
                int* rows, int* pos, int* nmiss, cudaStream_t st);
+// the plan alone, of the ids already routed, against another slot map (a prefill's streamed batch of experts)
+void m5n_moe_plan(const int* ids, const int* slot, int T, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss, cudaStream_t st);
 // h = max(0, c tanh(x / c))^2, n values (h may be x)
 void m5n_relu2(const float* x, float* h, size_t n, float c, cudaStream_t st);
 // yg[t] = sum over the token's resident experts k of wts[t][k] yd[pos[t][k]] (rows of 768; pos -1: not resident)

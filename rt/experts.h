@@ -276,14 +276,20 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         return n;
     }
 
-    // expert e of layer y from its files into dst (the slot layout without the pad)
-    static void read_bundle(const Layer& y, size_t e, uint8_t* dst) {
+    // the reads of expert e of layer y into dst (the slot layout without the pad) into r (room for 3), their count
+    static int bundle_reqs(const Layer& y, size_t e, uint8_t* dst, fio::Req* r) {
         const size_t gu = FF * y.ldg, dd = D * y.ldd;
         const size_t ng = y.u ? 1 : y.ng;   // the gate (or up) tensor's row groups an expert
-        fio::Req r[3] = { { y.g->f.get(), y.g->offset + e * gu * ng, gu * ng, dst },
-                          { y.d->f.get(), y.d->offset + e * dd, dd, dst + y.ng * gu },
-                          { y.u ? y.u->f.get() : nullptr, y.u ? y.u->offset + e * gu : 0, gu, dst + gu } };
-        if (!fio::read_batch(r, y.u ? 3 : 2)) {
+        r[0] = { y.g->f.get(), y.g->offset + e * gu * ng, gu * ng, dst };
+        r[1] = { y.d->f.get(), y.d->offset + e * dd, dd, dst + y.ng * gu };
+        r[2] = { y.u ? y.u->f.get() : nullptr, y.u ? y.u->offset + e * gu : 0, gu, dst + gu };
+        return y.u ? 3 : 2;
+    }
+
+    // expert e of layer y from its files into dst (the slot layout without the pad)
+    static void read_bundle(const Layer& y, size_t e, uint8_t* dst) {
+        fio::Req r[3];
+        if (!fio::read_batch(r, bundle_reqs(y, e, dst, r))) {
             fprintf(stderr, "cannot read expert %zu of %s\n", e, y.g->path.c_str());
             exit(1);
         }

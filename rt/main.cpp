@@ -1407,7 +1407,7 @@ int main(int argc, char** argv) {
         for (int d = 0; d < ndev; d++)
             have += gpu_info(gperm[d]).total;
         const int n = cfg.i("step_tokens");
-        step_tokens = std::clamp(n > 0 ? n : A::qfn || need * 1.2 < have ? MTX : MT, MT, MTX);
+        step_tokens = std::clamp(n > 0 ? n : A::qfn || need * 1.2 < have ? 1024 : MT, MT, A::m5n ? MTX : 1024);   // GLM's drafter, QFN: 1024
         if (!A::qfn)
             step_rows = step_tokens > MT ? MSX : MS;
     }
@@ -1620,8 +1620,12 @@ int main(int argc, char** argv) {
     xc.full = cfg.b("expert_preload_all");
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
     xc.hybrid = cfg.s("expert_policy") == "hybrid";
+    const bool stream = A::m5n && xc.hybrid;   // M5N's hybrid: a prefill step's misses of many rows through a GPU ring
     if (!A::qfn && xc.upload) {
-        printf("expert_policy %s: %s runs the cpu policy\n", cfg.s("expert_policy").c_str(), A::kind);
+        if (stream)
+            printf("expert_policy hybrid: %s streams a prefill step's misses of many rows through a GPU ring\n", A::kind);
+        else
+            printf("expert_policy %s: %s runs the cpu policy\n", cfg.s("expert_policy").c_str(), A::kind);
         xc.upload = xc.hybrid = false;
     }
     xc.spare_slots = !A::ink;
@@ -1969,6 +1973,13 @@ int main(int argc, char** argv) {
 
     if (!dense) {
         xc.init(tc.model);
+        if constexpr (A::m5n)
+            if (stream) {   // the stream's ring slots: the largest bundle, 4096-aligned for direct reads
+                size_t mb = 0;
+                for (auto& y : xc.L)
+                    mb = std::max(mb, y.bytes);
+                m5n::Model::xr_bytes = (mb + 4095) / 4096 * 4096;
+            }
         if (xc.full) {   // every expert in DRAM only when they fit beside the reserve
             size_t avail, total, all = 0;
             host_memory(avail, total);

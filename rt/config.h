@@ -121,10 +121,10 @@ struct Config {
         add("prefill_budget", "256", "live", "Scheduling", "int", "",
             "prompt tokens per step beside decoding sequences (256: no cap, but for longer steps, step_tokens)");
         add("step_tokens", "0", "restart", "Scheduling", "int", "",
-            "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024 (0: Flash Next and the 35B 1024, or 256 with "
-            "DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads each "
-            "expert's weights, on a GPU or the CPU, for more rows; "
-            "above 256 a GLM or Mistral step also holds 128 rows with logits (drafts), not 64. Bigger workspaces");
+            "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024, Mistral 5 Nano's to 4096 (0: Flash Next and the 35B "
+            "1024, or 256 with DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads "
+            "each expert's weights, on a GPU or the CPU, for more rows; above 256 a GLM or Mistral step also holds 128 rows with logits "
+            "(drafts), not 64. Bigger workspaces (M5N's GPU experts run in passes of 1024 tokens)");
         add("fp4_parts", "2", "restart", "Scheduling", "int", "",
             "NVFP4 experts on RTX 50 and RTX PRO Blackwell GPUs (an engine built with sm_120a code): their prompt steps multiply on the "
             "FP4 tensor cores, the activations as the sum of this many 4-bit parts (1: as NVIDIA's engines, faster in long steps; 2: "
@@ -272,7 +272,9 @@ struct Config {
             "a file that lists the image model's LoRAs to start with (rt/lora.h; the front end writes it from the Diffusion page's; empty: none)");
         add("expert_policy", "cpu", "restart", "Caches", "choice", "cpu,upload,hybrid",
             "QFN experts the GPU cache misses: computed on the CPU, uploaded to the GPU on demand, or uploaded only for steps with a "
-            "long prompt segment (hybrid)");
+            "long prompt segment (hybrid). Mistral 5 Nano: hybrid streams the misses of a step of at least expert_upload_min prompt "
+            "tokens with at least expert_prefill_rows (else expert_upload_rows) rows through a GPU ring, the rest on the CPU; "
+            "upload runs the cpu policy");
         add("expert_preload_all", "0", "restart", "Caches", "bool", "",
             "load every expert into immutable DRAM before serving, bypassing expert_dram_mib and its cache (off by itself when they "
             "do not fit in RAM beside a reserve)");
