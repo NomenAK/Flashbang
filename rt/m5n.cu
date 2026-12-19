@@ -1139,6 +1139,13 @@ __device__ __forceinline__ void mma(float* c, const uint32_t* a, const uint32_t*
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+                 : "r"(addr));
+}
+
 __device__ __forceinline__ uint32_t h2(__half a, __half b) {
     const __half2 h = __halves2half2(a, b);
     return *(const uint32_t*)&h;
@@ -1433,8 +1440,7 @@ __global__ void __launch_bounds__(1024) k_idx_top(const float* sc, int cap, int*
 // their pages' rows looked up first
 constexpr int AT = 32, AW = 32, AR = AD + 8;   // keys a tile, dims a warp, a K or V row in shared memory
 struct AttnMem {
-    __half k[AT][AR];
-    __half v[AT][AR];
+    __half kv[AT][AR];          // reused between K (q.K) and V (P V) to keep shared memory compact
     float s[AD / AW][AH][AT];   // the warps' parts of the scores
     __half p[AH][AT];
     float f[AH];                // what the tile's new maximum leaves of the sums so far
@@ -1476,40 +1482,37 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const void* pages,
         M.row[x - k0] = (uint32_t)m->page[m->poff[s] + pk / KP] * KP + pk % KP;
     }
 
-    // a tile in registers: 8 elements of 8 keys' K | V rows a thread; the next tile's loads run during this one
-    constexpr int NU = AT * (2 * AD / 8) / 256, KS = 256 / (2 * AD / 8);
-    const int lk = i / (2 * AD / 8), ld = i % (2 * AD / 8) * 8;   // the thread's first key, its elements
+    // half-tile in registers (4 keys x 8 elems/thread): fetch V(kb) during q.K + softmax, fetch K(kb + AT) during P V
+    constexpr int NU = AT * (AD / 8) / 256, KS = 256 / (AD / 8);
+    const int lk = i / (AD / 8), ld = i % (AD / 8) * 8;
     uint4 pre[NU];
-    auto fetch = [&](int kb) {
+    auto fetch = [&](int kb, int off) {
 #pragma unroll
         for (int u = 0; u < NU; u++) {
             const int x = kb + lk + u * KS;
             pre[u] = make_uint4(0, 0, 0, 0);
             if (x < k1) {
                 const uint32_t rw = M.row[x - k0];
-                pre[u] = load8(pages, (size_t)(rw / KP) * PE + (size_t)(rw % KP) * 2 * AD + ld, kvt);
+                pre[u] = load8(pages, (size_t)(rw / KP) * PE + (size_t)(rw % KP) * 2 * AD + off + ld, kvt);
             }
         }
     };
 
     __syncthreads();
     if (k0 < k1)
-        fetch(k0);
+        fetch(k0, 0);
     for (int kb = k0; kb < k1; kb += AT) {
         const int nt = min(AT, k1 - kb);
         __syncthreads();
 #pragma unroll
-        for (int u = 0; u < NU; u++) {
-            const int kk = lk + u * KS;
-            *(uint4*)(ld < AD ? &M.k[kk][ld] : &M.v[kk][ld - AD]) = to_f16(pre[u], kvt);
-        }
-        if (kb + AT < k1)
-            fetch(kb + AT);
+        for (int u = 0; u < NU; u++)
+            *(uint4*)&M.kv[lk + u * KS][ld] = to_f16(pre[u], kvt);
+        fetch(kb, AD);
         __syncthreads();
 #pragma unroll
         for (int kg = 0; kg < AT / 8; kg++) {   // q.K
             float v[4] = {};
-            const __half* kr = &M.k[kg * 8 + r][d0 + c];
+            const __half* kr = &M.kv[kg * 8 + r][d0 + c];
 #pragma unroll
             for (int k = 0; k < AW / 16; k++) {
                 const uint32_t kv[2] = { *(const uint32_t*)(kr + k * 16), *(const uint32_t*)(kr + k * 16 + 8) };
@@ -1543,6 +1546,12 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const void* pages,
                 M.f[h] = f;
         }
 
+        // K is dead after softmax's barrier: stage V into M.kv and prefetch K(kb + AT) during P V
+#pragma unroll
+        for (int u = 0; u < NU; u++)
+            *(uint4*)&M.kv[lk + u * KS][ld] = to_f16(pre[u], kvt);
+        if (kb + AT < k1)
+            fetch(kb + AT, 0);
         __syncthreads();
         uint32_t pa[AT / 16][4];
         const float f0 = M.f[r], f1 = M.f[r + 8];
@@ -1559,10 +1568,12 @@ __global__ void __launch_bounds__(256) k_attn(const float* q, const void* pages,
 #pragma unroll
         for (int k = 0; k < AT / 16; k++)   // P V
 #pragma unroll
-            for (int n = 0; n < AW / 8; n++) {
-                const int d = d0 + n * 8 + r, x = k * 16 + c;
-                const uint32_t kv[2] = { h2(M.v[x][d], M.v[x + 1][d]), h2(M.v[x + 8][d], M.v[x + 9][d]) };
-                mma(acc[n], pa[k], kv);
+            for (int np = 0; np < AW / 16; np++) {
+                uint32_t b0, b1, b2, b3;
+                ldmatrix_x4_trans(b0, b1, b2, b3, &M.kv[k * 16 + (lane & 15)][d0 + np * 16 + ((lane >> 4) << 3)]);
+                const uint32_t kv0[2] = { b0, b1 }, kv1[2] = { b2, b3 };
+                mma(acc[np * 2], pa[k], kv0);
+                mma(acc[np * 2 + 1], pa[k], kv1);
             }
     }
 
@@ -1648,8 +1659,9 @@ __global__ void k_layernorm_quant(const float* x, const float* w, const float* b
 
 // ---- FFN
 
-// a warp per token, 16 experts a lane
-__global__ void k_topk(const float* lg, const float* b, float scale, int T, int* ids, float* wts) {
+// a warp per token, 16 experts a lane; MARK: also mark pos[i] = slot[ids[i]] and count *nmiss (long steps, no k_moe_plan)
+template <bool MARK>
+__global__ void k_topk(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* pos, int* nmiss) {
     const int t = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (t >= T)
         return;
@@ -1697,10 +1709,19 @@ __global__ void k_topk(const float* lg, const float* b, float scale, int T, int*
         for (int k = 0; k < MK; k++)
             sum += top[k];
         sum = fmaxf(sum, FLT_MIN);
+        [[maybe_unused]] int miss = 0;
         for (int k = 0; k < MK; k++) {
             ids[t * MK + k] = ix[k];
             wts[t * MK + k] = top[k] / sum * scale;
+            if constexpr (MARK) {
+                const int p = slot[ix[k]];
+                pos[t * MK + k] = p;
+                miss += p < 0;
+            }
         }
+        if constexpr (MARK)
+            if (miss)
+                atomicAdd(nmiss, miss);
     }
 }
 
@@ -2268,8 +2289,14 @@ void m5n_layernorm_quant(const float* x, const float* w, const float* b, int8_t*
 
 void m5n_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
                int* rows, int* pos, int* nmiss, cudaStream_t st) {
-    cu_launch(k_topk, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, scale, T, ids, wts);
+    cu_launch(k_topk<false>, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, scale, T, ids, wts, (const int*)nullptr, (int*)nullptr,
+              (int*)nullptr);
     cu_launch(k_moe_plan, 1, NE, 0, st, ids, slot, T * MK, ng, gslot, off, rows, pos, nmiss);
+}
+
+void m5n_route_mark(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* pos, int* nmiss,
+                    cudaStream_t st) {
+    cu_launch(k_topk<true>, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, scale, T, ids, wts, slot, pos, nmiss);
 }
 
 void m5n_moe_plan(const int* ids, const int* slot, int T, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss, cudaStream_t st) {

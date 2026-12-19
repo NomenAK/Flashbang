@@ -359,79 +359,123 @@ template <class T> struct PageAlloc {
 
 // LRU of byte blobs by key, at most cap bytes (0: none kept). get() loads a missing key once: concurrent getters of a
 // key being loaded wait for that load, and a blob in use stays valid after its eviction (shared ownership). With a
-// score, insertions that ask for it evict the lowest scored blobs instead of the least recent. With pool, up to that
-// many evicted blobs nobody else holds are kept for the next loads of their size (fresh pages cost about as much as an
-// NVMe read)
+// score, insertions that ask for it evict the lowest scored blobs instead of the least recent; with score_gate, every
+// eviction picks the lowest scored blob and by_score insertions skip caching a blob scored no higher than the cache
+// floor. With pool, up to that many freed blobs are kept for reuse via a shared-pointer deleter (fresh pages cost about
+// as much as an NVMe read)
 struct BlobLru {
     heap::Tag tag = heap::Experts;
     using Bytes = vector<uint8_t, PageAlloc<uint8_t>>;
     using Blob = shared_ptr<Bytes>;
+    struct Spare {
+        mutex mu;
+        atomic<bool> enabled{ true };
+        vector<unique_ptr<Bytes>> v;
+    };
     mutex mu;
     list<pair<uint64_t, Blob>> lru;                                     // most recent first
     unordered_map<uint64_t, list<pair<uint64_t, Blob>>::iterator> at;   // key -> its place in lru
     unordered_map<uint64_t, std::shared_future<Blob>> busy;             // loads in flight
     size_t cap = 0, used = 0;                                           // bytes
     atomic<uint64_t> hits{ 0 }, misses{ 0 };
-    function<double(uint64_t)> score;   // optional: a key's worth
-    vector<uint64_t> low;               // score: the last scan's lowest keys, the lowest last
-    size_t pool = 0;                    // evicted blobs kept for reuse at most
-    vector<Blob> spare;                 // those blobs
+    function<double(uint64_t)> score;     // optional: a key's worth
+    bool score_gate = false;              // with score: always evict by score, refresh stale low entries, and floor-gate by_score inserts
+    vector<pair<double, uint64_t>> low;   // score: the last scan's lowest (score, key), lowest last
+    size_t pool = 0;                      // evicted / uncached blobs kept for reuse at most
+    shared_ptr<Spare> sp = make_shared<Spare>();
 
-    // evicts down to cap: the least recent blobs, or by_score the lowest scored (in order from a scan's 32 lowest,
-    // scanned again when they run out)
+    ~BlobLru() {
+        sp->enabled.store(false, std::memory_order_relaxed);
+        lock_guard l(sp->mu);
+        sp->v.clear();
+    }
+
+    // keep low.back() pointing to a live key (and, under score_gate, one whose score has not grown since the last scan)
+    bool ensure_low() {
+        while (!low.empty()) {
+            const auto [sc, key] = low.back();
+            // 25% hysteresis skips small drift while dropping entries promoted since the last scan
+            if (!at.count(key) || (score_gate && score(key) > sc * 1.25)) {
+                low.pop_back();
+                continue;
+            }
+            return true;
+        }
+        if (lru.empty())
+            return false;
+        vector<pair<double, uint64_t>> v;
+        v.reserve(lru.size());
+        for (auto& e : lru)
+            v.push_back({ score(e.first), e.first });
+        const size_t m = std::min<size_t>(256, v.size());
+        std::partial_sort(v.begin(), v.begin() + m, v.end());
+        for (size_t i = m; i-- > 0;)
+            low.push_back(v[i]);
+        return !low.empty();
+    }
+
+    // evicts down to cap: the least recent blobs, or by_score (or always under score_gate) the lowest scored
     void trim(bool by_score = false) {
         while (used > cap && !lru.empty()) {
-            if (!by_score || !score) {
+            if ((!score_gate && !by_score) || !score || !ensure_low()) {
                 erase_locked(lru.back().first);
                 continue;
             }
-
-            while (!low.empty() && !at.count(low.back()))
-                low.pop_back();
-            if (low.empty()) {
-                vector<pair<double, uint64_t>> v;
-                for (auto& e : lru)
-                    v.push_back({ score(e.first), e.first });
-                const size_t m = std::min<size_t>(256, v.size());
-                std::partial_sort(v.begin(), v.begin() + m, v.end());
-                for (size_t i = m; i-- > 0;)
-                    low.push_back(v[i].second);
-            }
-
-            erase_locked(low.back());
+            const uint64_t k = low.back().second;
             low.pop_back();
+            erase_locked(k);
         }
     }
 
     void set_cap(size_t c) {
         lock_guard l(mu);
         cap = c;
+        sp->enabled.store(cap > 0, std::memory_order_relaxed);
         trim();
-        if (!cap)
-            spare.clear();
+        if (!cap) {
+            lock_guard sl(sp->mu);
+            sp->v.clear();
+        }
     }
 
-    // an n-byte blob for a load: a spare one of that size, else a new one
+    // an n-byte blob for a load: a spare one of that size, else a new one; returns to sp when its last holder drops it
     Blob blob(size_t n) {
         heap::Scope scope(tag);
-        {
-            lock_guard l(mu);
-            for (auto& b : spare)
+        unique_ptr<Bytes> raw;
+        const size_t lim = pool;
+        if (lim) {
+            lock_guard l(sp->mu);
+            for (auto& b : sp->v)
                 if (b->size() == n) {
-                    Blob r = std::move(b);
-                    b = std::move(spare.back());
-                    spare.pop_back();
-                    return r;
+                    raw = std::move(b);
+                    b = std::move(sp->v.back());
+                    sp->v.pop_back();
+                    break;
                 }
         }
-
-        auto b = make_shared<Bytes>(n);
-        mem_local(b->data(), n);   // on the node of this thread (first-touch on the load/copy that follows)
-        return b;
+        if (!raw) {
+            raw = make_unique<Bytes>(n);
+            mem_local(raw->data(), n);   // on the node of this thread (first-touch on the load/copy that follows)
+        }
+        if (!lim)
+            return Blob(raw.release());
+        auto s = sp;
+        return Blob(raw.release(), [s, lim](Bytes* p) {
+            if (s->enabled.load(std::memory_order_relaxed)) {
+                lock_guard l(s->mu);
+                if (s->enabled.load(std::memory_order_relaxed) && s->v.size() < lim) {
+                    s->v.emplace_back(p);
+                    return;
+                }
+            }
+            delete p;
+        });
     }
 
     void put_locked(uint64_t k, const Blob& b, bool by_score = false) {
         if (at.count(k) || b->size() > cap)
+            return;
+        if (score_gate && by_score && score && used + b->size() > cap && ensure_low() && score(k) <= score(low.back().second))
             return;
 
         lru.emplace_front(k, b);
@@ -466,16 +510,13 @@ struct BlobLru {
         if (it == at.end())
             return;
 
-        auto& b = it->second->second;
-        used -= b->size();
-        if (b.use_count() == 1 && spare.size() < pool)
-            spare.push_back(std::move(b));
+        used -= it->second->second->size();
         lru.erase(it->second);
         at.erase(it);
     }
 
     // the blob of key k, loaded on a miss: load(uint8_t* dst) fills n bytes; count: in hits / misses; by_score: its
-    // insertion evicts by score
+    // insertion evicts by score (and gates admission on the cache floor under score_gate)
     template <class L> Blob get(uint64_t k, size_t n, L&& load, bool count = true, bool by_score = false) {
         heap::Scope scope(tag);
         unique_lock l(mu);

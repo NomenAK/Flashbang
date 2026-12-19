@@ -1629,6 +1629,7 @@ int main(int argc, char** argv) {
         xc.upload = xc.hybrid = false;
     }
     xc.spare_slots = !A::ink;
+    xc.layer_balanced = A::m5n;
     auto set_spares = [&] {
         const int s = cfg.i("expert_spares");
         xc.max_spares = s < 0 ? (cfg.b("promote") ? A::XC::SP : 0) : std::clamp(s, 0, A::XC::SP);

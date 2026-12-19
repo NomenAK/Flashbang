@@ -67,6 +67,10 @@ void m5n_layernorm_quant(const float* x, const float* w, const float* b, int8_t*
 // misses counted in nmiss for the CPU)
 void m5n_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
                int* rows, int* pos, int* nmiss, cudaStream_t st);
+// routing without the single-warp group plan (long steps that plan in lots): pos[i] = slot[ids[i]] (>= 0 resident, -1 miss)
+// and *nmiss incremented by the misses (zeroed by the caller)
+void m5n_route_mark(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* pos, int* nmiss,
+                    cudaStream_t st);
 // the plan alone, of the ids already routed, against another slot map (a prefill's streamed batch of experts)
 void m5n_moe_plan(const int* ids, const int* slot, int T, int* ng, int* gslot, int* off, int* rows, int* pos, int* nmiss, cudaStream_t st);
 // h = max(0, c tanh(x / c))^2, n values (h may be x)

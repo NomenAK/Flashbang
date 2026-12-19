@@ -842,8 +842,10 @@ mixer L+1 ...
   d's experts (`cpu_domains`: NUMA node, L3 cache, or one). A worker serves its domain's queue and the shared one,
   and steals from other domains when both are empty. Each queue has two classes: prompt work (jobs of steps with
   prompt tokens) runs only when no other work is ready, and while some stream decodes only on the last
-  `prefill_workers` workers (0: all). Workers take a job's items one at a time, so a decoding step's job waits for
-  the next free worker rather than for a prompt layer's hundreds of CPU experts.
+  `prefill_workers` workers (0: all). Within a class, jobs marked `urgent` run ahead of non-urgent ones (FIFO within
+  each tier), so latency-critical work such as M5N's streaming reads and routing count is not queued behind CPU
+  experts. Workers take a job's items one at a time, so a decoding step's job waits for the next free worker rather
+  than for a prompt layer's hundreds of CPU experts.
 - **IO lane**: `io_workers` threads (0: as many as CPU workers): weight loads, embeddings, n-gram rows, expert
   bundle reads and upload/eviction copies. `direct_io` bypasses the OS file cache.
 - **KV snapshot thread** (`rt/kvstore.h`): device copies on its own streams, disk IO.
@@ -1014,14 +1016,16 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 - **cpu policy** (default): misses compute on the CPU. Residency follows a score per (layer, expert): the CPU time a
   resident copy saves, one read of its weights in every step that uses it plus 0.45 of that per routed row (a
   prefill miss of about 9 rows costs about 5 reads, a decode miss 1.5), fading with a half-life of 32 decode steps'
-  time (a step of T tokens counts 1 + T / 32, so a long prompt fades as fast as it ran). The scores start from the
-  saved statistics and order every fill, so a reconfiguration keeps what was learned. Promotions (`promote`) run
-  alongside the steps: each layer has up to 8 spare slots (`expert_spares`, default 8; `-1` uses 0 when `promote` is
-  off; fewer frees VRAM for more resident experts), and per spare the j-th best non-resident expert replaces the
-  j-th worst resident one when their scores differ by more than 1.5 times their noise (the root of their sum), the
-  largest margins first. Bundles go through a 32-bundle pinned ring to the h2d stream, then a patch of `dslot` on the
-  layer's compute stream switches them in (earlier steps keep the old map, later ones the new). Freed slots are
-  spares again after the plan, reused once the steps that may still read them are done (the conductor's fence).
+  time (a step of T tokens counts 1 + T / 32, so a long prompt fades as fast as it ran; M5N's `layer_balanced` mode
+  caps that decay step at 16 so multi-thousand-token prefill steps cannot collapse prior scores below the promotion
+  floor). The scores start from the saved statistics and order every fill, so a reconfiguration keeps what was learned.
+  Promotions (`promote`) run alongside the steps: each layer has up to 8 spare slots (`expert_spares`, default 8; `-1`
+  uses 0 when `promote` is off; fewer frees VRAM for more resident experts), and per spare the j-th best non-resident
+  expert replaces the j-th worst resident one when their scores differ by more than 1.5 times their noise (the root of
+  their sum), the largest margins first. Bundles go through a 32-bundle pinned ring to the h2d stream, then a patch of
+  `dslot` on the layer's compute stream switches them in (earlier steps keep the old map, later ones the new). Freed
+  slots are spares again after the plan, reused once the steps that may still read them are done (the conductor's
+  fence).
   The constants come from replaying routing dumps (`FB_ROUTES=<file>` writes one) of stories, code, reasoning, chat,
   other languages and agent prompts: half-lives from 32 to 128 do about equally well, the noise multiple trades
   adaptation (1) against churn under load (2), and the swaps per layer and plan are the lever for prefill. No single
@@ -1052,16 +1056,19 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   background its reads wait while a step's are in flight (`reading`), so a prompt that comes meanwhile has the drive.
   `expert_preload_all` instead loads every bundle into one immutable store (no cache), on as many threads as IO workers. Under the cpu policy:
   - A miss of a step with prompt tokens evicts the lowest DRAM score (`drec`: the residency score with each step's
-    units divided by its 1 + T / 32, so what a copy saves per unit of time), in order from a scan's 32 lowest. A
+    units divided by its 1 + T / 32, so what a copy saves per unit of time), in order from a scan's 256 lowest. A
     prompt chunk uses nearly every expert of a layer, so an LRU cycles through them all; this way a prompt's experts
-    make way for each other, and a decode's stay. Every other insertion evicts the least recent: decode misses less
-    with recency than with scores.
+    make way for each other, and a decode's stay. Every other insertion evicts the least recent: on other models,
+    decode misses less with recency than with scores. M5N enables `layer_balanced`: its `drec` EMA normalizes each
+    layer's total to a constant `S0` (preventing early layers processed first in a long step from losing DRAM slots
+    to later layers), evictions always pick the lowest `drec` score (including decode), and misses on prompt steps of
+    at least 256 tokens skip caching when scored no higher than the cache floor.
   - A promotion takes its hot expert out of DRAM (it moves to the GPU; a `copy` in the timeline, a `load` only when
     DRAM lacks it and it is read from the files, which bench counts) and copies its cold one back from its slot:
     d2h into an 8-bundle pinned ring, paced by the hot reads, then an IO worker. Most of those are hit on the CPU
     later; without it a demoted expert is a file read away even when the cache could hold every CPU expert.
-  - Up to 16 evicted bundles nobody holds are reused by the next loads of their size: fresh pages cost about as much
-    as the read itself.
+  - Up to 32 freed bundles (48 on M5N) are returned to a spare pool via a shared-pointer deleter and reused by the
+    next loads of their size: fresh pages cost about as much as the read itself.
   - `xreads` in the stats counts the bundles read from the file (TUNING.md 2.1).
 
 ### 6.4 Sequence state

@@ -270,11 +270,12 @@ inline vector<thread> spawn(int n, CpuList cpus, bool background, function<void(
     } while (0)
 
 // A pool of workers over queues. Worker w serves the queues serve[w] (its CPU domain's, then the shared one), taking
-// work items from the oldest ready job among them, and when they are empty helps with steal[w] (the other domains');
-// whoever finishes a job's last item completes it. A CpuLane is one queue of a pool; the IO lane has a pool of its own.
-// Each queue has two classes: prompt work (jobs of steps with prompt tokens) goes only when no other work is ready, and
-// only to the last lo_cap workers, so a prompt's hundreds of CPU experts a layer neither hold up decoding steps nor
-// stream through every core's caches (workers are pinned in core order: the last ones share the last L3)
+// work items from the oldest ready job among them (urgent jobs first within each class), and when they are empty helps
+// with steal[w] (the other domains'); whoever finishes a job's last item completes it. A CpuLane is one queue of a pool;
+// the IO lane has a pool of its own. Each queue has two classes: prompt work (jobs of steps with prompt tokens) goes
+// only when no other work is ready, and only to the last lo_cap workers, so a prompt's hundreds of CPU experts a layer
+// neither hold up decoding steps nor stream through every core's caches (workers are pinned in core order: the last ones
+// share the last L3)
 struct CpuPool {
     struct Item {   // a queued job, with its push order
         uint64_t seq;
@@ -319,19 +320,31 @@ struct CpuPool {
     void push(int k, Job* j) {
         {
             lock_guard l(mu);
-            q[j->st && j->st->prefill > 0][k].push_back({ seq++, j });
+            auto& dq = q[j->st && j->st->prefill > 0][k];
+            if (j->urgent) {
+                auto it = dq.begin();
+                while (it != dq.end() && it->j->urgent)
+                    ++it;
+                dq.insert(it, { seq++, j });
+            } else {
+                dq.push_back({ seq++, j });
+            }
         }
 
         cv.notify_all();
     }
 
-    // the queue of the oldest job of class c in worker w's queues, else in those it helps with (-1: none)
+    // the queue of the oldest job of class c in worker w's queues, else in those it helps with (-1: none; urgent first)
     int pick(int w, int c) {
         int k = -1;
         for (auto* s : { &serve[w], &steal[w] }) {
             for (int x : *s)
-                if (!q[c][x].empty() && (k < 0 || q[c][x].front().seq < q[c][k].front().seq))
-                    k = x;
+                if (!q[c][x].empty()) {
+                    const bool ux = q[c][x].front().j->urgent;
+                    const bool uk = k >= 0 && q[c][k].front().j->urgent;
+                    if (k < 0 || (ux && !uk) || (ux == uk && q[c][x].front().seq < q[c][k].front().seq))
+                        k = x;
+                }
             if (k >= 0)
                 break;
         }
@@ -345,7 +358,8 @@ struct CpuPool {
         if (!pin.empty())
             pin_thread(pin[w]);
         for (;;) {
-            // the next item of the oldest job of the first class with work (prompt work on the last lo_cap workers)
+            // the next item of the first ready job (urgent first, then oldest) of the first class with work
+            // (prompt work on the last lo_cap workers)
             Job* j;
             int item;
             {
