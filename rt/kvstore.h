@@ -32,7 +32,7 @@
 
 namespace kvs {
 namespace fs = std::filesystem;
-using Blob = shared_ptr<vector<uint8_t>>;
+using Blob = fio::BlobLru::Blob;
 
 // a snapshot's or a page's key: two independent 64-bit hashes of its tokens (FNV-1a, and a multiply-xorshift one),
 // seeded by the fingerprint
@@ -552,7 +552,7 @@ struct Store {
         h.n = n;
         h.mtp_ok = mtp;
         h.body = body;
-        auto b = make_shared<vector<uint8_t>>(sizeof h + (size_t)n * 4 + body);
+        auto b = make_shared<fio::BlobLru::Bytes>(sizeof h + (size_t)n * 4 + body);
         memcpy(b->data(), &h, sizeof h);
         return b;
     }
@@ -566,7 +566,7 @@ struct Store {
             const uint64_t t0 = now_ns();
             fio::File f;
             if (f.init(path(k, n, mtp), direct)) {
-                b = make_shared<vector<uint8_t>>(f.size);
+                b = make_shared<fio::BlobLru::Bytes>(f.size);
                 if (!f.read(0, f.size, b->data()))
                     b.reset();
                 span(t0, false, true, f.size);
@@ -601,7 +601,7 @@ struct Store {
             size_t body = state(t.slot, t.sbuf, nullptr, nullptr);
             for (int k = 0; k * kp < n; k++)
                 body += page(0, std::min(kp, n - k * kp), nullptr, nullptr);
-            t.blob = make_shared<vector<uint8_t>>(body);
+            t.blob = make_shared<fio::BlobLru::Bytes>(body);
             uint8_t* h = t.blob->data();
             h += state(t.slot, t.sbuf, h, &ps);
             for (int k = 0; k * kp < n; k++)

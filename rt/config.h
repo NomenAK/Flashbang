@@ -109,7 +109,7 @@ struct Config {
         add("residual_format", "f32", "live", "Memory and formats", "choice", "f32,bf16",
             "the residual between GPUs at a stage boundary (bf16: half the PCIe bytes, slightly less exact)");
         add("kv_format", "f16", "drain", "Memory and formats", "choice", "f32,f16,bf16,e4m3",
-            "KV cache elements (e4m3: FP8 without scales, half the bytes of f16; the Qwen models only, DeepSeek and Inkling use f16)");
+            "KV cache elements (e4m3: FP8 without scales, half the bytes of f16; Qwen and Mistral 5 Nano, DeepSeek/Inkling/GLM use f16)");
         add("waves", "0", "restart", "Scheduling", "int", "",
             "steps in flight, each with its own workspaces: enough to keep every GPU busy (0: two per GPU, to fill the gaps of the CPU "
             "experts; DSF: about four in all, one per GPU on four; one for a dense model or when every expert fits); the running "
@@ -120,11 +120,13 @@ struct Config {
             "fewer keep the waves pipelined over the GPUs");
         add("prefill_budget", "256", "live", "Scheduling", "int", "",
             "prompt tokens per step beside decoding sequences (256: no cap, but for longer steps, step_tokens)");
+        add("prefill_balance", "0", "live", "Scheduling", "bool", "",
+            "a long prompt in chunks of equal size, each at most what a step holds, rather than full ones and a short last one");
         add("step_tokens", "0", "restart", "Scheduling", "int", "",
-            "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024 (0: Flash Next and the 35B 1024, or 256 with "
-            "DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads each "
-            "expert's weights, on a GPU or the CPU, for more rows; "
-            "above 256 a GLM or Mistral step also holds 128 rows with logits (drafts), not 64. Bigger workspaces");
+            "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024, Mistral 5 Nano's to 8192 (0: Flash Next and the 35B "
+            "1024, or 256 with DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads "
+            "each expert's weights, on a GPU or the CPU, for more rows; above 256 a GLM or Mistral step also holds 128 rows with logits "
+            "(drafts), not 64. Bigger workspaces (M5N's GPU experts run in passes of 1024 tokens)");
         add("fp4_parts", "2", "restart", "Scheduling", "int", "",
             "NVFP4 experts on RTX 50 and RTX PRO Blackwell GPUs (an engine built with sm_120a code): their prompt steps multiply on the "
             "FP4 tensor cores, the activations as the sum of this many 4-bit parts (1: as NVIDIA's engines, faster in long steps; 2: "
@@ -272,7 +274,9 @@ struct Config {
             "a file that lists the image model's LoRAs to start with (rt/lora.h; the front end writes it from the Diffusion page's; empty: none)");
         add("expert_policy", "cpu", "restart", "Caches", "choice", "cpu,upload,hybrid",
             "QFN experts the GPU cache misses: computed on the CPU, uploaded to the GPU on demand, or uploaded only for steps with a "
-            "long prompt segment (hybrid)");
+            "long prompt segment (hybrid). Mistral 5 Nano: hybrid streams the misses of a step of at least expert_upload_min prompt "
+            "tokens with at least expert_prefill_rows (else expert_upload_rows) rows through a GPU ring, the rest on the CPU; "
+            "upload runs the cpu policy");
         add("expert_preload_all", "0", "restart", "Caches", "bool", "",
             "load every expert into immutable DRAM before serving, bypassing expert_dram_mib and its cache (off by itself when they "
             "do not fit in RAM beside a reserve)");
@@ -286,6 +290,9 @@ struct Config {
         add("expert_host_copies", "0", "restart", "Caches", "bool", "",
             "upload/hybrid: keep uploaded experts in the DRAM cache and skip copying evictions back while their host copy remains (uses "
             "expert_dram_mib for both GPU and CPU experts; ignored with expert_preload_all)");
+        add("expert_spares", "8", "drain", "Caches", "int", "",
+            "CPU policy: spare slots per MoE layer reserved for background promotions (0 to 8; -1: auto, 8 with promote on, 0 with promote "
+            "off; fewer frees VRAM for more resident experts)");
         add("ipc", "", "restart", "Model and server", "str", "",
             "the front end's shared-memory session (set by the front end; empty: no front end)");
         add("direct_io", "1", "restart", "Caches", "bool", "",
@@ -335,7 +342,7 @@ struct Config {
                                "yarn_original", "kv_pages", "state_format", "residual_format", "kv_format", "waves", "stage0_waves", "step_tokens", "graphs",
                                "mtp", "dflash", "mtp_streams", "mtp_depth", "mtp_chain_streams", "mtp_min_p", "copy_drafts", "mtp_expert_mib",
                                "mtp_q8", "mtp_head_q4", "vision", "vision_max_tokens", "vision_gpu", "vision_q8", "expert_policy", "expert_preload_all",
-                               "expert_dram_mib", "ngram_dram_mib", "preload", "abliterated", "tail_skip" })
+                               "expert_spares", "expert_dram_mib", "ngram_dram_mib", "preload", "abliterated", "tail_skip" })
             find(k)->per_model = true;
     }
 

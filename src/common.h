@@ -206,5 +206,24 @@ inline constexpr auto kPairSh = make_pair_sh();
 inline constexpr int8_t kValuesIQ4NL[16] = { -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113 };
 // E2M1 magnitudes times two
 inline constexpr int8_t kValuesFP4[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+// E2M1 magnitudes times two, biased by +12 to unsigned [0..24] for direct vpdpbusd without abs/sign
+inline constexpr uint8_t kValuesFP4U8[16] = { 12, 13, 14, 15, 16, 18, 20, 24, 12, 11, 10, 9, 8, 6, 4, 0 };
+
+// E8M0 shared scale halved (matching e8m0_half in simd.h) for branchless LUT scale loads
+struct alignas(64) E8M0Table {
+    float v[256];
+};
+
+consteval E8M0Table make_e8m0_half() {
+    E8M0Table t{};
+    float x = 0x1p-128f;
+    for (int e = 0; e < 256; e++) {
+        t.v[e] = x;
+        if (e < 255)
+            x *= 2.0f;
+    }
+    return t;
+}
+inline constexpr auto kE8M0Half = make_e8m0_half();
 
 }

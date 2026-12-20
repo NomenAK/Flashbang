@@ -1361,11 +1361,11 @@ int main(int argc, char** argv) {
         if (k.ends_with(".context_length"))
             native = atoi(v[0].c_str());
 
-    // the KV format (the choices are in KV_* order): DeepSeek's, Inkling's, GLM's and M5N's kernels have no FP8 KV, so e4m3 is
+    // the KV format (the choices are in KV_* order): DeepSeek's, Inkling's and GLM's kernels have no FP8 KV, so e4m3 is
     // f16 there (they had written f32 elements into pages sized for e4m3, four times past them)
     auto kv_format = [&] {
         const int k = cfg.choice("kv_format");
-        return (info->arch == Arch::DSF || info->arch == Arch::INK || info->arch == Arch::GLM || info->arch == Arch::M5N) && k == KV_E4M3
+        return (info->arch == Arch::DSF || info->arch == Arch::INK || info->arch == Arch::GLM) && k == KV_E4M3
                    ? (int)KV_F16
                    : k;
     };
@@ -1407,7 +1407,7 @@ int main(int argc, char** argv) {
         for (int d = 0; d < ndev; d++)
             have += gpu_info(gperm[d]).total;
         const int n = cfg.i("step_tokens");
-        step_tokens = std::clamp(n > 0 ? n : A::qfn || need * 1.2 < have ? MTX : MT, MT, MTX);
+        step_tokens = std::clamp(n > 0 ? n : A::qfn || need * 1.2 < have ? 1024 : MT, MT, A::m5n ? MTX : 1024);   // GLM's drafter, QFN: 1024
         if (!A::qfn)
             step_rows = step_tokens > MT ? MSX : MS;
     }
@@ -1627,11 +1627,21 @@ int main(int argc, char** argv) {
     xc.full = cfg.b("expert_preload_all");
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
     xc.hybrid = cfg.s("expert_policy") == "hybrid";
+    const bool stream = A::m5n && xc.hybrid;   // M5N's hybrid: a prefill step's misses of many rows through a GPU ring
     if (!A::qfn && xc.upload) {
-        printf("expert_policy %s: %s runs the cpu policy\n", cfg.s("expert_policy").c_str(), A::kind);
+        if (stream)
+            printf("expert_policy hybrid: %s streams a prefill step's misses of many rows through a GPU ring\n", A::kind);
+        else
+            printf("expert_policy %s: %s runs the cpu policy\n", cfg.s("expert_policy").c_str(), A::kind);
         xc.upload = xc.hybrid = false;
     }
     xc.spare_slots = !A::ink;
+    xc.layer_balanced = A::m5n;
+    auto set_spares = [&] {
+        const int s = cfg.i("expert_spares");
+        xc.max_spares = s < 0 ? (cfg.b("promote") ? A::XC::SP : 0) : std::clamp(s, 0, A::XC::SP);
+    };
+    set_spares();
     xc.keep_host = xc.upload && cfg.b("expert_host_copies");
     xc.min_rows = std::max(1, cfg.i("expert_upload_rows"));
     xc.min_prefill = std::max(1, cfg.i("expert_upload_min"));
@@ -1976,6 +1986,13 @@ int main(int argc, char** argv) {
 
     if (!dense) {
         xc.init(tc.model);
+        if constexpr (A::m5n)
+            if (stream) {   // the stream's ring slots: the largest bundle, 4096-aligned for direct reads
+                size_t mb = 0;
+                for (auto& y : xc.L)
+                    mb = std::max(mb, y.bytes);
+                m5n::Model::xr_bytes = (mb + 4095) / 4096 * 4096;
+            }
         if (xc.full) {   // every expert in DRAM only when they fit beside the reserve
             size_t avail, total, all = 0;
             host_memory(avail, total);
@@ -3181,6 +3198,10 @@ int main(int argc, char** argv) {
                 continue;
 
             int n = std::min({ (int)q->pending.size(), cap - T, room });
+            if (cfg.b("prefill_balance") && n < (int)q->pending.size()) {   // equal chunks: as many as full ones take
+                const int np = (int)q->pending.size(), parts = (np + n - 1) / n;
+                n = (np + parts - 1) / parts;
+            }
             for (int k : q->keep)   // a chunk ends at a cache point
                 if (k > (int)q->toks.size()) {
                     n = std::min(n, k - (int)q->toks.size());
@@ -3865,6 +3886,7 @@ int main(int argc, char** argv) {
         for (auto& gm : graph_memory)
             gm.reset();
         mem_settings();
+        set_spares();
         kvt = kv_format();
         sfmt = cfg.choice("state_format");
         graph_max = cfg.i("graphs");

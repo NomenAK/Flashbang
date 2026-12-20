@@ -209,7 +209,7 @@ struct Seq {
     int sbuf = 0;                       // the current recurrent-state buffer (of a drafting slot); dense models: its undo log's rows that stood
     vector<int> pages;                  // its KV pages, in order (rt/ops.h: KP tokens each)
     bool admitted = false;              // it has had a slot (the front end knows it)
-    shared_ptr<vector<uint8_t>> blob;   // parked: its state, in host memory until it gets a slot again
+    kvs::Blob blob;                     // parked: its state, in host memory until it gets a slot again
     uint32_t mix = 0;                   // its tokens ran: 0 stock, 1 abliterated, else (switched on the way) a value of its own
     bool mtp_ok = true;                 // the MTP layer saw every position so far (its KV cache is whole; DFlash2: its ring): may draft
     shared_ptr<kvs::Task> kv;           // a snapshot copy of this sequence's state in flight (rt/kvstore.h): it waits

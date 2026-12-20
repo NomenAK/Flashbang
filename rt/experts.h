@@ -112,6 +112,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     // the expert policy (expert_policy): misses computed on the CPU, or exchanged with the GPU cache
     bool upload = false;     // upload or hybrid: misses can be uploaded
     bool spare_slots = true; // CPU policy: spare slots for promotions (INK: none, every expert is resident)
+    int max_spares = SP;     // CPU policy: spare slots per layer (0 .. SP, expert_spares)
+    bool layer_balanced = false;   // cap long-step decay, normalize drec per layer to S0, and enable score-gated DRAM caching
     bool hybrid = false;     // only for steps with a prompt segment of at least min_prefill tokens
     int min_prefill = 128;   // expert_upload_min
     int min_rows = 1;        // expert_upload_rows: fewer routed rows than this compute on the CPU
@@ -162,9 +164,10 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     // 1 + T / 32 of them, so a long prompt fades as fast as it ran): a step adds the layer's weight w per unit, and w grows
     // by 2^((1 + T / 32) / HALF) a step (rescaled when large). Seeded from cnt (seed); the fills and the promotions order
     // by them. The DRAM caches' prompt misses evict the lowest drec: the same with a step's units divided by its
-    // 1 + T / 32 (what a copy in DRAM saves per unit of time), so a prompt's experts make way for each other before a
-    // decode's
-    static constexpr double HALF = 32, B = 0.45;
+    // 1 + T / 32 (what a copy in DRAM saves per unit of time). Under layer_balanced (M5N, multi-thousand-token steps), dt
+    // is capped at HALF / 2 and drec is normalized to a constant per-layer total S0 so early layers never lose their DRAM
+    // experts to later layers that have not decayed yet
+    static constexpr double HALF = 32, B = 0.45, S0 = 27 * HALF / 0.6931;
     unique_ptr<double[]> rec{ new double[NL * NE]() };
     unique_ptr<double[]> drec{ new double[NL * NE]() };
     double w[NL] = {};
@@ -177,7 +180,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             for (int e = 0; e < NE; e++)
                 t += cnt[l * NE + e];
             for (int e = 0; e < NE; e++)
-                drec[l * NE + e] = rec[l * NE + e] = t ? cnt[l * NE + e] * (27 * HALF / 0.6931) / t : 0;
+                drec[l * NE + e] = rec[l * NE + e] = t ? cnt[l * NE + e] * S0 / t : 0;
             w[l] = 1;
         }
     }
@@ -189,15 +192,38 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     void recent(int l, const int* ids, int n, int T) {
         lock_guard lk(rmu[l]);
         double *r = &rec[l * NE], *d = &drec[l * NE];
-        const double wd = w[l] / (1 + T / 32.0);
-        uint8_t seen[NE] = {};
-        for (int i = 0; i < n; i++) {
-            const double u = seen[ids[i]] ? B : 1 + B;
-            r[ids[i]] += u * w[l];
-            d[ids[i]] += u * wd;
-            seen[ids[i]] = 1;
+        if (!layer_balanced) {
+            const double wd = w[l] / (1 + T / 32.0);
+            uint8_t seen[NE] = {};
+            for (int i = 0; i < n; i++) {
+                const double u = seen[ids[i]] ? B : 1 + B;
+                r[ids[i]] += u * w[l];
+                d[ids[i]] += u * wd;
+                seen[ids[i]] = 1;
+            }
+            w[l] *= exp2((1 + T / 32.0) / HALF);
+        } else {
+            const double dt = 1 + T / 32.0, dt_eff = std::min(dt, HALF / 2);
+            const double dec = exp2(dt_eff / HALF);
+            uint32_t c[NE] = {};
+            for (int i = 0; i < n; i++)
+                c[ids[i]]++;
+            double utot = 0;
+            for (int e = 0; e < NE; e++)
+                if (c[e])
+                    utot += 1 + B * c[e];
+            if (utot > 0) {
+                const double rscale = w[l] * (dt_eff / dt);
+                const double dscale = w[l] * (dec - 1) * S0 / utot;
+                for (int e = 0; e < NE; e++)
+                    if (c[e]) {
+                        const double u = 1 + B * c[e];
+                        r[e] += u * rscale;
+                        d[e] += u * dscale;
+                    }
+            }
+            w[l] *= dec;
         }
-        w[l] *= exp2((1 + T / 32.0) / HALF);
         if (w[l] > 1e200) {
             for (int e = 0; e < NE; e++)
                 r[e] /= w[l], d[e] /= w[l];
@@ -209,13 +235,16 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     vector<CpuLane*> lane;                   // per CPU domain: its workers' queue (its DRAM cache: dram[d])
 
     // n CPU domains (lane[d] their queues), total cache bytes split evenly. CPU policy: misses of steps with prompt
-    // tokens evict the lowest DRAM scores (drec), the rest the least recent
+    // tokens evict the lowest DRAM scores (drec), the rest the least recent; under layer_balanced (M5N), evictions always
+    // pick the lowest drec and long-prompt misses are rejected when colder than the cache floor
     void domains(const vector<CpuLane*>& lanes, size_t total) {
         lane = lanes;
         dram.clear();
         for (size_t d = 0; d < lanes.size(); d++) {
             dram.push_back(make_unique<fio::BlobLru>());
-            dram.back()->pool = 16;
+            // 48 covers concurrent prefetched stream batches and CPU reads without fresh-page faults
+            dram.back()->pool = layer_balanced ? 48 : 32;
+            dram.back()->score_gate = layer_balanced;
             if (!upload)
                 dram.back()->score = [this](uint64_t k) { return dram_score((int)(k / NE), (int)(k % NE)); };
         }
@@ -276,14 +305,20 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         return n;
     }
 
-    // expert e of layer y from its files into dst (the slot layout without the pad)
-    static void read_bundle(const Layer& y, size_t e, uint8_t* dst) {
+    // the reads of expert e of layer y into dst (the slot layout without the pad) into r (room for 3), their count
+    static int bundle_reqs(const Layer& y, size_t e, uint8_t* dst, fio::Req* r) {
         const size_t gu = FF * y.ldg, dd = D * y.ldd;
         const size_t ng = y.u ? 1 : y.ng;   // the gate (or up) tensor's row groups an expert
-        fio::Req r[3] = { { y.g->f.get(), y.g->offset + e * gu * ng, gu * ng, dst },
-                          { y.d->f.get(), y.d->offset + e * dd, dd, dst + y.ng * gu },
-                          { y.u ? y.u->f.get() : nullptr, y.u ? y.u->offset + e * gu : 0, gu, dst + gu } };
-        if (!fio::read_batch(r, y.u ? 3 : 2)) {
+        r[0] = { y.g->f.get(), y.g->offset + e * gu * ng, gu * ng, dst };
+        r[1] = { y.d->f.get(), y.d->offset + e * dd, dd, dst + y.ng * gu };
+        r[2] = { y.u ? y.u->f.get() : nullptr, y.u ? y.u->offset + e * gu : 0, gu, dst + gu };
+        return y.u ? 3 : 2;
+    }
+
+    // expert e of layer y from its files into dst (the slot layout without the pad)
+    static void read_bundle(const Layer& y, size_t e, uint8_t* dst) {
+        fio::Req r[3];
+        if (!fio::read_batch(r, bundle_reqs(y, e, dst, r))) {
             fprintf(stderr, "cannot read expert %zu of %s\n", e, y.g->path.c_str());
             exit(1);
         }
@@ -396,7 +431,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
 
         const Layer& y = L[l];
         const size_t n = y.payload();
-        auto b = make_shared<vector<uint8_t>>(src, src + n);
+        auto b = dram[dom(swap.cold)]->blob(n);
+        memcpy(b->data(), src, n);
         dram[dom(swap.cold)]->put((uint64_t)l * NE + swap.cold, b);
     }
 
@@ -528,15 +564,16 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     }
 
     // greedy fill of each GPU's capacity with the hottest experts of its layers (gpu_of[l]); returns the routings covered.
-    // CPU policy: a layer's first expert also takes its SP spare slots (for promotions; not without spares)
+    // CPU policy: a layer's first expert also takes its sp spare slots (for promotions; not without spares)
     uint64_t fill(const vector<int>& gpu_of, vector<size_t> cap, bool apply) {
+        const int sp = !upload && spare_slots ? std::clamp(max_spares, 0, SP) : 0;
         uint64_t hit = 0;
         int n[NL] = {};
         for (int i : order()) {
             const int l = i / NE, gd = gpu_of[l];
             if (!L[l].bytes)
                 continue;
-            const size_t need = L[l].bytes * (!upload && spare_slots && !n[l] ? 1 + SP : 1);
+            const size_t need = L[l].bytes * (sp && !n[l] ? 1 + sp : 1);
             if (cap[gd] < need)
                 continue;
 
@@ -550,8 +587,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             }
         }
 
-        for (int l = 0; l < NL && apply && !upload && spare_slots; l++)   // (ex.size() == NE would mean all resident)
-            for (int k = 0; n[l] && k < std::min(SP, NE - 1 - n[l]); k++) {
+        for (int l = 0; l < NL && apply && sp; l++)   // (ex.size() == NE would mean all resident)
+            for (int k = 0; n[l] && k < std::min(sp, NE - 1 - n[l]); k++) {
                 L[l].spares.push_back((int)L[l].ex.size());
                 L[l].ex.push_back(-1);
             }

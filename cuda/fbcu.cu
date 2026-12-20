@@ -185,7 +185,18 @@ __device__ __forceinline__ uint32_t lut16(uint32_t n, const uint32_t* t) {
 }
 #define B4(a, b, c, d) ((uint32_t)(uint8_t)(a) | (uint32_t)(uint8_t)(b) << 8 | (uint32_t)(uint8_t)(c) << 16 | (uint32_t)(uint8_t)(d) << 24)
 __constant__ uint32_t c_iq4nl[4] = { B4(-127, -104, -83, -65), B4(-49, -35, -22, -10), B4(1, 13, 25, 38), B4(53, 69, 89, 113) };
-__constant__ uint32_t c_fp4[4] = { B4(0, 1, 2, 3), B4(4, 6, 8, 12), B4(0, -1, -2, -3), B4(-4, -6, -8, -12) };
+
+// E2M1 x 2 table applied to the low nibble of each byte of n (bit-identical to lut16(..., c_fp4), compile-time immediates)
+__device__ __forceinline__ uint32_t fp4_lut4(uint32_t n) {
+    constexpr uint32_t t0 = B4(0, 1, 2, 3), t1 = B4(4, 6, 8, 12);
+    constexpr uint32_t t2 = B4(0, -1, -2, -3), t3 = B4(-4, -6, -8, -12);
+    const uint32_t n0 = n & 0x07070707u;
+    const uint32_t t = (n0 | (n0 >> 4)) & 0x00770077u;
+    const uint32_t s = t | (t >> 8);
+    const uint32_t lo = __byte_perm(t0, t1, s), hi = __byte_perm(t2, t3, s);
+    const uint32_t m = ((n >> 3) & 0x01010101u) * 0xffu;
+    return (lo & ~m) | (hi & m);
+}
 
 // 16 bytes of nibbles (Q4_0 layout: word i -> elements 4i.. low, 16 + 4i.. high) through a table
 __device__ __forceinline__ void nib4(Q32& r, const uint32_t* x, const uint32_t* lut) {
@@ -312,7 +323,11 @@ template <> __device__ __forceinline__ void dec<T_Q8_0>(const uint8_t* b, int, Q
 template <> __device__ __forceinline__ void dec<T_MXFP4>(const uint8_t* b, int, Q32& r) {
     uint32_t x[4];
     ldw<4>(b + 1, x);
-    nib4(r, x, c_fp4);
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        r.w[i] = fp4_lut4(x[i]);
+        r.w[4 + i] = fp4_lut4(x[i] >> 4);
+    }
     const uint32_t e = b[0];
     scale(r, __uint_as_float(e < 2 ? 0x00200000u << e : (e - 1) << 23));
 }
@@ -320,12 +335,12 @@ template <> __device__ __forceinline__ void dec<T_MXFP4>(const uint8_t* b, int, 
 template <> __device__ __forceinline__ void dec<T_NVFP4>(const uint8_t* b, int c, Q32& r) {
     uint32_t x[4];
     ldw<4, 4>(b + 4 + 16 * c, x);
-    const uint32_t t[4] = { c_fp4[0], c_fp4[1], c_fp4[2], c_fp4[3] };
+#pragma unroll
     for (int h = 0; h < 2; h++) {   // per 16: byte j low nibble -> element j, high -> 8 + j
-        r.w[4 * h] = lut16(x[2 * h] & 0x0f0f0f0f, t);
-        r.w[4 * h + 1] = lut16(x[2 * h + 1] & 0x0f0f0f0f, t);
-        r.w[4 * h + 2] = lut16(x[2 * h] >> 4 & 0x0f0f0f0f, t);
-        r.w[4 * h + 3] = lut16(x[2 * h + 1] >> 4 & 0x0f0f0f0f, t);
+        r.w[4 * h] = fp4_lut4(x[2 * h]);
+        r.w[4 * h + 1] = fp4_lut4(x[2 * h + 1]);
+        r.w[4 * h + 2] = fp4_lut4(x[2 * h] >> 4);
+        r.w[4 * h + 3] = fp4_lut4(x[2 * h + 1] >> 4);
         r.s[h] = ue4m3_half(b[2 * c + h]);
     }
 }
@@ -883,6 +898,332 @@ template <int T, int MR> __global__ void __launch_bounds__(128)
     __shared__ uint4 sbuf[4][2][NV + 2];
     const int wid = threadIdx.x >> 5, n0 = (blockIdx.x * 4 + wid) * 2, m0 = blockIdx.y * MR;
     gemv_rows_w<T, MR, 2>(W + (size_t)n0 * ldw, ldw, sbuf[wid], a, nullptr, C, N, K, n0, m0, min(MR, M - m0));
+}
+
+// MXFP4 grouped GEMV at K = 768 (24 blocks): 4 rows a warp (8 lanes a row, blocks sl, sl + 16, sl + 8; bit-identical to k_gemv_g)
+template <int MR>
+__device__ __forceinline__ void gemv_mxfp4_k768_rows(const uint8_t* rowp, CuAct a, const int* rows, float* C, int N, int n, int p0, int m,
+                                                     int sl) {
+    const int8_t* aq[MR];
+    const float* as[MR];
+#pragma unroll
+    for (int r = 0; r < MR; r++) {
+        const int p = p0 + (r < m ? r : 0), rr = rows ? rows[p] : p;
+        aq[r] = a.q + (size_t)rr * 768;
+        as[r] = a.s + (size_t)rr * 24;
+    }
+
+    float acc[MR] = {};
+    const int blks[3] = { sl, sl + 16, sl + 8 };
+#pragma unroll
+    for (int bi = 0; bi < 3; bi++) {
+        const int blk = blks[bi];
+        const uint8_t* bp = rowp + (size_t)blk * 17;
+        uint32_t x[4];
+        ldw<4>(bp + 1, x);
+        const uint32_t eb = bp[0];
+        const float ws = __uint_as_float(eb < 2 ? 0x00200000u << eb : (eb - 1) << 23);
+        const uint32_t w0 = fp4_lut4(x[0]), w1 = fp4_lut4(x[1]), w2 = fp4_lut4(x[2]), w3 = fp4_lut4(x[3]);
+        const uint32_t w4 = fp4_lut4(x[0] >> 4), w5 = fp4_lut4(x[1] >> 4), w6 = fp4_lut4(x[2] >> 4), w7 = fp4_lut4(x[3] >> 4);
+#pragma unroll
+        for (int r = 0; r < MR; r++) {
+            const int4* ap = (const int4*)(aq[r] + 32 * blk);
+            const int4 x0 = ap[0], x1 = ap[1];
+            int d0 = __dp4a((int)w0, x0.x, 0), d1 = __dp4a((int)w4, x1.x, 0);
+            d0 = __dp4a((int)w1, x0.y, d0);
+            d1 = __dp4a((int)w5, x1.y, d1);
+            d0 = __dp4a((int)w2, x0.z, d0);
+            d1 = __dp4a((int)w6, x1.z, d1);
+            d0 = __dp4a((int)w3, x0.w, d0);
+            d1 = __dp4a((int)w7, x1.w, d1);
+            const float v = __fmul_rn(ws * (float)(d0 + d1), as[r][blk]);
+            acc[r] = __fadd_rn(acc[r], v);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MR; r++) {
+        float v = acc[r];
+        v += __shfl_xor_sync(0xffffffff, v, 4);
+        v += __shfl_xor_sync(0xffffffff, v, 2);
+        v += __shfl_xor_sync(0xffffffff, v, 1);
+        if (sl == 0 && r < m)
+            C[(size_t)(p0 + r) * N + n] = v;
+    }
+}
+
+__global__ void __launch_bounds__(128)
+k_gemv_g_mxfp4_k768(const uint8_t* __restrict__ W, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
+                    CuAct a, float* __restrict__ C, int N) {
+    __shared__ uint4 sbuf[4][105];
+    const int g = blockIdx.y;
+    if (g >= *ng)
+        return;
+
+    const int p0 = off[g], e = off[g + 1];
+    if (p0 >= e)
+        return;
+
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    const int n0 = (blockIdx.x * 4 + wid) * 4;
+    const uint8_t* src0 = W + (size_t)gslot[g] * wstride + (size_t)n0 * 408;
+    const int lead = (int)((uintptr_t)src0 & 15), nv = (1632 + lead + 15) / 16;
+    const uint4* s16 = (const uint4*)(src0 - lead);
+    sbuf[wid][lane] = __ldg(s16 + lane);
+    sbuf[wid][lane + 32] = __ldg(s16 + lane + 32);
+    sbuf[wid][lane + 64] = __ldg(s16 + lane + 64);
+    if (lane + 96 < nv)
+        sbuf[wid][lane + 96] = __ldg(s16 + lane + 96);
+    __syncwarp();
+
+    const int sub = lane >> 3, sl = lane & 7;
+    const uint8_t* rowp = (const uint8_t*)sbuf[wid] + lead + sub * 408;
+    for (int p = p0; p < e; p += 4) {
+        const int m = min(4, e - p);
+        if (m <= 1)
+            gemv_mxfp4_k768_rows<1>(rowp, a, rows, C, N, n0 + sub, p, m, sl);
+        else if (m <= 2)
+            gemv_mxfp4_k768_rows<2>(rowp, a, rows, C, N, n0 + sub, p, m, sl);
+        else
+            gemv_mxfp4_k768_rows<4>(rowp, a, rows, C, N, n0 + sub, p, m, sl);
+    }
+}
+
+// MXFP4 grouped GEMV at K = 4096 (ldw = 2176 B, 16-byte aligned): loads 2 rows (272 uint4) per warp once (bit-identical to k_gemv_g)
+template <int MR>
+__device__ __forceinline__ void gemv_mxfp4_k4096_rows(const uint8_t* r0, const uint8_t* r1, CuAct a, const int* rows, float* C, int N,
+                                                      int n0, int p0, int m) {
+    const int lane = threadIdx.x & 31;
+    const int8_t* aq[MR];
+    const float* as[MR];
+#pragma unroll
+    for (int r = 0; r < MR; r++) {
+        const int p = p0 + (r < m ? r : 0), rr = rows ? rows[p] : p;
+        aq[r] = a.q + (size_t)rr * 4096 + 32 * lane;
+        as[r] = a.s + (size_t)rr * 128 + lane;
+    }
+
+    float acc[2][MR] = {};
+#pragma unroll
+    for (int c0 = 0; c0 < 128; c0 += 32) {
+        const Q32 q0 = dec_at<T_MXFP4>(r0 + (size_t)c0 * 17, 32 * lane);
+        const Q32 q1 = dec_at<T_MXFP4>(r1 + (size_t)c0 * 17, 32 * lane);
+#pragma unroll
+        for (int r = 0; r < MR; r++) {
+            const int4* ap = (const int4*)(aq[r] + 32 * c0);
+            const int4 x0 = ap[0], x1 = ap[1];
+            const float sr = as[r][c0];
+            {
+                int d0 = __dp4a((int)q0.w[0], x0.x, 0), d1 = __dp4a((int)q0.w[4], x1.x, 0);
+                d0 = __dp4a((int)q0.w[1], x0.y, d0);
+                d1 = __dp4a((int)q0.w[5], x1.y, d1);
+                d0 = __dp4a((int)q0.w[2], x0.z, d0);
+                d1 = __dp4a((int)q0.w[6], x1.z, d1);
+                d0 = __dp4a((int)q0.w[3], x0.w, d0);
+                d1 = __dp4a((int)q0.w[7], x1.w, d1);
+                float v = q0.s[0] * (float)(d0 + d1);
+                v *= sr;
+                acc[0][r] += v;
+            }
+            {
+                int d0 = __dp4a((int)q1.w[0], x0.x, 0), d1 = __dp4a((int)q1.w[4], x1.x, 0);
+                d0 = __dp4a((int)q1.w[1], x0.y, d0);
+                d1 = __dp4a((int)q1.w[5], x1.y, d1);
+                d0 = __dp4a((int)q1.w[2], x0.z, d0);
+                d1 = __dp4a((int)q1.w[6], x1.z, d1);
+                d0 = __dp4a((int)q1.w[3], x0.w, d0);
+                d1 = __dp4a((int)q1.w[7], x1.w, d1);
+                float v = q1.s[0] * (float)(d0 + d1);
+                v *= sr;
+                acc[1][r] += v;
+            }
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int r = 0; r < MR; r++) {
+            float v = acc[i][r];
+            for (int o = 16; o; o >>= 1)
+                v += __shfl_xor_sync(0xffffffff, v, o);
+            if (lane == 0 && r < m)
+                C[(size_t)(p0 + r) * N + n0 + i] = v;
+        }
+}
+
+__global__ void __launch_bounds__(128)
+k_gemv_g_mxfp4_k4096(const uint8_t* __restrict__ W, size_t wstride, const int* ng, const int* gslot, const int* off, const int* rows,
+                     CuAct a, float* __restrict__ C, int N) {
+    __shared__ uint4 sbuf[4][273];   // 272 uint4 (2 rows x 2176 B) + 1 uint4 padding for ldw<4> tail over-read
+    const int g = blockIdx.y;
+    if (g >= *ng)
+        return;
+
+    const int p0 = off[g], e = off[g + 1];
+    if (p0 >= e)
+        return;
+
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    const int n0 = (blockIdx.x * 4 + wid) * 2;
+    const uint4* s16 = (const uint4*)(W + (size_t)gslot[g] * wstride + (size_t)n0 * 2176);
+#pragma unroll
+    for (int j = 0; j < 8; j++)
+        sbuf[wid][lane + 32 * j] = __ldg(s16 + lane + 32 * j);
+    if (lane < 16)
+        sbuf[wid][lane + 256] = __ldg(s16 + lane + 256);
+    __syncwarp();
+
+    const uint8_t* r0 = (const uint8_t*)sbuf[wid];
+    const uint8_t* r1 = r0 + 2176;
+    for (int p = p0; p < e; p += 4) {
+        const int m = min(4, e - p);
+        if (m <= 1)
+            gemv_mxfp4_k4096_rows<1>(r0, r1, a, rows, C, N, n0, p, m);
+        else if (m <= 2)
+            gemv_mxfp4_k4096_rows<2>(r0, r1, a, rows, C, N, n0, p, m);
+        else
+            gemv_mxfp4_k4096_rows<4>(r0, r1, a, rows, C, N, n0, p, m);
+    }
+}
+
+// Q8_0 GEMV at K = 768 (ldw = 816): 4 rows a warp, 2 warps a block (bit-identical to k_gemv)
+template <int MR> __global__ void __launch_bounds__(64)
+k_gemv_q8_k768(const uint8_t* __restrict__ W, CuAct a, float* __restrict__ C, int M, int N) {
+    __shared__ uint4 sbuf[2][206];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5;
+    const int n0 = (blockIdx.x * 2 + wid) * 4;
+    const uint8_t* src0 = W + (size_t)n0 * 816;
+    const int lead = (int)((uintptr_t)src0 & 15), nv = (3264 + lead + 15) / 16;
+    const uint4* s16 = (const uint4*)(src0 - lead);
+#pragma unroll
+    for (int j = 0; j < 6; j++)
+        sbuf[wid][lane + 32 * j] = __ldg(s16 + lane + 32 * j);
+    if (lane + 192 < nv)
+        sbuf[wid][lane + 192] = __ldg(s16 + lane + 192);
+    __syncwarp();
+
+    const int sub = lane >> 3, sl = lane & 7;
+    const uint8_t* rowp = (const uint8_t*)sbuf[wid] + lead + sub * 816;
+    const int8_t* aq[MR];
+    const float* as[MR];
+#pragma unroll
+    for (int r = 0; r < MR; r++) {
+        const int rr = r < M ? r : 0;
+        aq[r] = a.q + (size_t)rr * 768;
+        as[r] = a.s + (size_t)rr * 24;
+    }
+
+    float acc[MR] = {};
+    const int blks[3] = { sl, sl + 16, sl + 8 };
+#pragma unroll
+    for (int bi = 0; bi < 3; bi++) {
+        const int blk = blks[bi];
+        const uint8_t* bp = rowp + (size_t)blk * 34;
+        uint32_t rw[8];
+        ldw<8>(bp + 2, rw);
+        const float ws = h2f(bp);
+#pragma unroll
+        for (int r = 0; r < MR; r++) {
+            const int4* ap = (const int4*)(aq[r] + 32 * blk);
+            const int4 x0 = ap[0], x1 = ap[1];
+            int d0 = __dp4a((int)rw[0], x0.x, 0), d1 = __dp4a((int)rw[4], x1.x, 0);
+            d0 = __dp4a((int)rw[1], x0.y, d0);
+            d1 = __dp4a((int)rw[5], x1.y, d1);
+            d0 = __dp4a((int)rw[2], x0.z, d0);
+            d1 = __dp4a((int)rw[6], x1.z, d1);
+            d0 = __dp4a((int)rw[3], x0.w, d0);
+            d1 = __dp4a((int)rw[7], x1.w, d1);
+            const float v = __fmul_rn(ws * (float)(d0 + d1), as[r][blk]);
+            acc[r] = __fadd_rn(acc[r], v);
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < MR; r++) {
+        float v = acc[r];
+        v += __shfl_xor_sync(0xffffffff, v, 4);
+        v += __shfl_xor_sync(0xffffffff, v, 2);
+        v += __shfl_xor_sync(0xffffffff, v, 1);
+        if (sl == 0 && r < M)
+            C[(size_t)r * N + n0 + sub] = v;
+    }
+}
+
+// up to 4 Q8_0 matrices over the same activations in one launch (bit-identical to k_gemv<T_Q8_0, MR>)
+template <int MR> __global__ void __launch_bounds__(128)
+k_gemv_q8_multi(CuMats ms, size_t ldw, CuAct a, int M, int K) {
+    using F = Fmt<T_Q8_0>;
+    constexpr int SEG = F::BY * 1024 / F::QK, NV = (SEG + 30) / 16;
+    __shared__ uint4 sbuf[4][NV + 2];
+    const int lane = threadIdx.x & 31, wid = threadIdx.x >> 5, nc = K / 32;
+    int n = blockIdx.x * 4 + wid;
+    const uint8_t* W;
+    float* C;
+    int N;
+    if (n < ms.N[0]) {
+        W = ms.W[0];
+        C = ms.C[0];
+        N = ms.N[0];
+    } else if ((n -= ms.N[0]) < ms.N[1]) {
+        W = ms.W[1];
+        C = ms.C[1];
+        N = ms.N[1];
+    } else if ((n -= ms.N[1]) < ms.N[2]) {
+        W = ms.W[2];
+        C = ms.C[2];
+        N = ms.N[2];
+    } else {
+        n -= ms.N[2];
+        W = ms.W[3];
+        C = ms.C[3];
+        N = ms.N[3];
+    }
+    const uint8_t* src = W + (size_t)n * ldw;
+    const int8_t* aq[MR];
+    const float* as[MR];
+    for (int r = 0; r < MR; r++) {
+        const int rr = r < M ? r : 0;
+        aq[r] = a.q + (size_t)rr * K + 32 * lane;
+        as[r] = a.s + (size_t)rr * nc + lane;
+    }
+
+    float acc[MR] = {};
+    for (int c0 = 0; c0 < nc; c0 += 32, src += SEG) {
+        const int nch = min(32, nc - c0), lead = (int)((uintptr_t)src & 15), nv = (F::BY * nch * 32 / F::QK + lead + 15) / 16;
+        const uint4* s16 = (const uint4*)(src - lead);
+        for (int j = 0; j < (NV + 31) / 32; j++)
+            if (lane + 32 * j < nv)
+                sbuf[wid][lane + 32 * j] = __ldg(s16 + lane + 32 * j);
+        __syncwarp();
+        if (lane < nch) {
+            const Q32 q = dec_at<T_Q8_0>((const uint8_t*)sbuf[wid] + lead, 32 * lane);
+            for (int r = 0; r < MR; r++) {
+                const int4* ap = (const int4*)(aq[r] + 32 * c0);
+                const int4 x0 = ap[0], x1 = ap[1];
+                int d0 = __dp4a((int)q.w[0], x0.x, 0), d1 = __dp4a((int)q.w[4], x1.x, 0);
+                d0 = __dp4a((int)q.w[1], x0.y, d0);
+                d1 = __dp4a((int)q.w[5], x1.y, d1);
+                d0 = __dp4a((int)q.w[2], x0.z, d0);
+                d1 = __dp4a((int)q.w[6], x1.z, d1);
+                d0 = __dp4a((int)q.w[3], x0.w, d0);
+                d1 = __dp4a((int)q.w[7], x1.w, d1);
+                float v = q.s[0] * (float)(d0 + d1);
+                v *= as[r][c0];
+                acc[r] += v;
+            }
+        }
+
+        __syncwarp();
+    }
+
+    for (int r = 0; r < MR; r++) {
+        float v = acc[r];
+        for (int o = 16; o; o >>= 1)
+            v += __shfl_xor_sync(0xffffffff, v, o);
+        if (lane == 0 && r < M)
+            C[(size_t)r * N + n] = v;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2038,6 +2379,18 @@ template <int T, int BMT> static void mma(const uint8_t* W, size_t ldw, CuAct a,
 
 template <int T> static void launch(const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int N, int K, int path) {
     if (path == CU_GEMV || (path == CU_AUTO && M <= 8) || N % BN) {   // the MMA tiles N by BN (DSF's indexer weights: 32)
+        if constexpr (T == T_Q8_0)
+            if (K == 768 && ldw == 816 && N % 8 == 0 && M >= 1 && M <= 4) {
+                if (M <= 1)
+                    cu_launch(k_gemv_q8_k768<1>, N / 8, 64, 0, cu_default_stream, W, a, C, M, N);
+                else if (M <= 2)
+                    cu_launch(k_gemv_q8_k768<2>, N / 8, 64, 0, cu_default_stream, W, a, C, M, N);
+                else
+                    cu_launch(k_gemv_q8_k768<4>, N / 8, 64, 0, cu_default_stream, W, a, C, M, N);
+                if (!cu_recorder)
+                    CK(cudaGetLastError());
+                return;
+            }
         const int nb = N / 4, full = M / 8, m0 = full * 8, m = M - m0;
         if (full && N % 8 == 0)   // the passes of 8 rows in one launch
             cu_launch(k_gemv_w<T, 8>, dim3(N / 8, full), 128, 0, cu_default_stream, W, ldw, a, C, m0, N, K);
@@ -2077,8 +2430,47 @@ void cu_gemm(int w, const uint8_t* W, size_t ldw, CuAct a, float* C, int M, int 
 #undef X
 }
 
+bool cu_gemv_multi(int w, const CuMats& ms, size_t ldw, CuAct a, int M, int K) {
+    // K = 768 stays on k_gemv_q8_k768 (4 rows a warp, all 32 lanes active)
+    int total = 0;
+    bool ok = w == T_Q8_0 && M >= 1 && M <= 4 && K != 768, ended = false;
+    for (int i = 0; ok && i < 4; i++) {
+        if (ms.N[i] < 0 || ms.N[i] % 4 || (ms.N[i] && (ended || !ms.W[i] || !ms.C[i])))
+            ok = false;
+        else if (!ms.N[i])
+            ended = true;
+        else
+            total += ms.N[i];
+    }
+    if (!ok || !total)
+        return false;
+    if (M <= 1)
+        cu_launch(k_gemv_q8_multi<1>, total / 4, 128, 0, cu_default_stream, ms, ldw, a, M, K);
+    else if (M <= 2)
+        cu_launch(k_gemv_q8_multi<2>, total / 4, 128, 0, cu_default_stream, ms, ldw, a, M, K);
+    else
+        cu_launch(k_gemv_q8_multi<4>, total / 4, 128, 0, cu_default_stream, ms, ldw, a, M, K);
+    if (!cu_recorder)
+        CK(cudaGetLastError());
+    return true;
+}
+
 template <int T> static void launch_g(const uint8_t* W, size_t ldw, size_t wstride, const int* ng, const int* gslot, const int* off,
                                       const int* rows, int gmax, CuAct a, float* C, int N, int K) {
+    if constexpr (T == T_MXFP4) {
+        if (K == 768 && ldw == 408 && N % 16 == 0) {
+            cu_launch(k_gemv_g_mxfp4_k768, dim3(N / 16, gmax), 128, 0, cu_default_stream, W, wstride, ng, gslot, off, rows, a, C, N);
+            if (!cu_recorder)
+                CK(cudaGetLastError());
+            return;
+        }
+        if (K == 4096 && ldw == 2176 && N % 8 == 0 && ((uintptr_t)W & 15) == 0 && (wstride & 15) == 0) {
+            cu_launch(k_gemv_g_mxfp4_k4096, dim3(N / 8, gmax), 128, 0, cu_default_stream, W, wstride, ng, gslot, off, rows, a, C, N);
+            if (!cu_recorder)
+                CK(cudaGetLastError());
+            return;
+        }
+    }
     if (N % 8 == 0)   // 2 rows a warp
         cu_launch(k_gemv_g<T, 2>, dim3(N / 8, gmax), 128, 0, cu_default_stream, W, ldw, wstride, ng, gslot, off, rows, a, C, N, K);
     else

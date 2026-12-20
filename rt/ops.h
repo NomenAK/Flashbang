@@ -8,8 +8,8 @@
 // per-step metadata (device copy per wave and stage): token rows are segments of sequences, each with a state slot.
 // Ops that mix positions within a sequence read it, so a captured graph serves every step with the same T.
 constexpr int MT = 256, MS = 64;        // tokens, segments / logit rows per step
-constexpr int MTX = 1024, MSX = 128;    // of GLM's longer steps at most
-inline int step_tokens = MT;            // GLM's (step_tokens: MT to MTX)
+constexpr int MTX = 8192, MSX = 128;    // of M5N's longer steps at most (GLM's and QFN's: 1024)
+inline int step_tokens = MT;            // GLM's, QFN's and M5N's (step_tokens: MT to 1024, M5N's to MTX)
 inline int step_rows = MS;
 
 // The KV cache is a pool of pages of KP tokens, the same page numbers on every GPU (each holds its own attention

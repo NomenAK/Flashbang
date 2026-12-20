@@ -62,6 +62,10 @@ template <class T> vector<T> down(const T* p, size_t n) {
     CK(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
     return v;
 }
+template <class... P> void free_all(P*... p) {
+    for (void* q : { (void*)p... })
+        CK(cudaFree(q));
+}
 
 struct Err {
     double abs = 0, ref = 0;
@@ -87,20 +91,43 @@ double sig(double x) {
     return 1 / (1 + exp(-x));
 }
 
-// element formats (0 / KV_F32 f32, 1 / KV_F16 f16, 2 / KV_BF16 bf16) on the host
+// element formats (0 / KV_F32 f32, 1 / KV_F16 f16, 2 / KV_BF16 bf16, 3 / KV_E4M3 e4m3) on the host
+uint8_t h_f_e4m3(float f) {
+    uint32_t fb;
+    memcpy(&fb, &f, 4);
+    const uint32_t s = fb >> 24 & 0x80;
+    const float a = std::min(fabsf(f), 448.f);
+    if (a < 0.015625f)
+        return (uint8_t)(s | (uint32_t)std::lrint((double)a * 512.0));
+    uint32_t u;
+    memcpy(&u, &a, 4);
+    u += 0x7ffff + (u >> 20 & 1);
+    return (uint8_t)(s | ((u >> 23) - 120) << 3 | (u >> 20 & 7));
+}
+// same E4M3 decode as src/simd.h's e4m3() (standalone nvcc check does not include src/simd.h)
+float h_e4m3_f(uint32_t b) {
+    const int e = (int)(b >> 3 & 15), m = (int)(b & 7);
+    const float v = e ? ldexpf((float)(8 + m), e - 10) : ldexpf((float)m, -9);
+    return b & 0x80 ? -v : v;
+}
 int fbytes(int f) {
-    return f ? 2 : 4;
+    return f == KV_F32 ? 4 : f == KV_E4M3 ? 1 : 2;
 }
 void fput(void* p, size_t i, int f, float v) {
-    if (f == 1)
+    if (f == KV_F16)
         ((__half*)p)[i] = __float2half(v);
-    else if (f == 2)
+    else if (f == KV_BF16)
         ((__nv_bfloat16*)p)[i] = __float2bfloat16(v);
+    else if (f == KV_E4M3)
+        ((uint8_t*)p)[i] = h_f_e4m3(v);
     else
         ((float*)p)[i] = v;
 }
 float fget(const void* p, size_t i, int f) {
-    return f == 1 ? __half2float(((const __half*)p)[i]) : f == 2 ? __bfloat162float(((const __nv_bfloat16*)p)[i]) : ((const float*)p)[i];
+    return f == KV_F16    ? __half2float(((const __half*)p)[i])
+           : f == KV_BF16 ? __bfloat162float(((const __nv_bfloat16*)p)[i])
+           : f == KV_E4M3 ? h_e4m3_f(((const uint8_t*)p)[i])
+                          : ((const float*)p)[i];
 }
 float fround(float v, int f) {
     char b[4];
@@ -426,7 +453,7 @@ void attention() {
     float *dsc = alloc<float>((size_t)QC * cap), *dsc1 = alloc<float>(cap), *dpart = alloc<float>(M5N_PART);
     int* dsel = alloc<int>(TM * NSEL);
 
-    for (int kvt : { KV_F16, KV_BF16, KV_F32 }) {
+    for (int kvt : { KV_F16, KV_BF16, KV_F32, KV_E4M3 }) {
         void* pages = alloc<uint8_t>(pool * kv_bytes(kvt));
         CK(cudaMemset(pages, 0xff, pool * kv_bytes(kvt)));
 
@@ -762,6 +789,858 @@ void ffn() {
     }
 }
 
+// ---- quant fusions, m5n_gemvf2, m5n_gdp_fused
+
+void check_q32(const char* name, const vector<float>& ref, const vector<int8_t>& aq, const vector<float>& as) {
+    long bad_s = 0, bad_q = 0;
+    const size_t nb = ref.size() / 32;
+    for (size_t b = 0; b < nb; b++) {
+        float amax = 0.f;
+        for (int j = 0; j < 32; j++)
+            amax = std::max(amax, fabsf(ref[b * 32 + j]));
+        const float s = amax / 127.0f;
+        bad_s += as[b] != s;
+        for (int j = 0; j < 32; j++) {
+            const int8_t q = s > 0.f ? (int8_t)std::lrintf(ref[b * 32 + j] / s) : 0;
+            bad_q += aq[b * 32 + j] != q;
+        }
+    }
+    char label[96];
+    snprintf(label, sizeof(label), "%s (scales + int8)", name);
+    count(label, bad_s + bad_q, (long)(nb + ref.size()));
+}
+
+void quant_fusions() {
+    const int T = 5;
+    const float eps = 1e-5f, leps = 1e-6f;
+
+    // m5n_read_quant (with and without out)
+    {
+        auto R = randn((size_t)T * DR), lg = randu(3, -3, 3), w = randu(D, .4, 2.3);
+        float *dR = up(R), *dlg = up(lg), *dw = up(w), *dout = alloc<float>((size_t)T * D), *dout2 = alloc<float>((size_t)T * D);
+        int8_t* daq = alloc<int8_t>((size_t)T * D);
+        float* das = alloc<float>((size_t)T * D / 32);
+        m5n_read(dR, dlg, dw, eps, dout, T, 0);
+        auto ref = down(dout, (size_t)T * D);
+        for (int wo = 0; wo < 2; wo++) {
+            m5n_read_quant(dR, dlg, dw, eps, wo ? dout2 : nullptr, daq, das, T, 0);
+            auto aq = down(daq, (size_t)T * D);
+            auto as = down(das, (size_t)T * D / 32);
+            check_q32(wo ? "m5n_read_quant (with out)" : "m5n_read_quant (no out)", ref, aq, as);
+            if (wo) {
+                auto o2 = down(dout2, (size_t)T * D);
+                long bad = 0;
+                for (size_t i = 0; i < ref.size(); i++)
+                    bad += o2[i] != ref[i];
+                count("m5n_read_quant out exact", bad, (long)ref.size());
+            }
+        }
+        free_all(dR, dlg, dw, dout, dout2, daq, das);
+    }
+
+    // m5n_gate_norm_quant
+    {
+        auto o = randn((size_t)T * GH * GV), z = randn((size_t)T * GH * GV, 2), w = randu(GH * GV, .4, 2.3);
+        float *dO = up(o), *dz = up(z), *dw = up(w), *dy = alloc<float>(o.size());
+        int8_t* daq = alloc<int8_t>(o.size());
+        float* das = alloc<float>(o.size() / 32);
+        m5n_gate_norm(dO, dz, dw, eps, dy, T, 0);
+        auto ref = down(dy, o.size());
+        m5n_gate_norm_quant(dO, dz, dw, eps, daq, das, T, 0);
+        check_q32("m5n_gate_norm_quant", ref, down(daq, o.size()), down(das, o.size() / 32));
+        free_all(dO, dz, dw, dy, daq, das);
+    }
+
+    // m5n_layernorm_quant (n = 3072)
+    {
+        auto x = randn((size_t)T * D, 2), w = randu(D, .5, 1.5), b = randn(D, .3);
+        float *dx = up(x), *dw = up(w), *db = up(b), *dy = alloc<float>(x.size());
+        int8_t* daq = alloc<int8_t>(x.size());
+        float* das = alloc<float>(x.size() / 32);
+        m5n_layernorm(dx, dw, db, dy, T, D, leps, 0);
+        auto ref = down(dy, x.size());
+        m5n_layernorm_quant(dx, dw, db, daq, das, T, D, leps, 0);
+        check_q32("m5n_layernorm_quant n 3072", ref, down(daq, x.size()), down(das, x.size() / 32));
+        free_all(dx, dw, db, dy, daq, das);
+    }
+
+    // m5n_relu2_quant (negatives, exact zeros, NaN, large values)
+    {
+        const size_t n = 4096 * 7;
+        auto x = randn(n, 20);
+        x[3] = 0.f;
+        x[17] = -0.f;
+        x[33] = NAN;
+        for (int j = 64; j < 96; j++)
+            x[j] = -5.f;   // all-zero 32-element group (s == 0)
+        float *dx = up(x), *dh = alloc<float>(n);
+        int8_t* daq = alloc<int8_t>(n);
+        float* das = alloc<float>(n / 32);
+        m5n_relu2(dx, dh, n, 16.f, 0);
+        auto ref = down(dh, n);
+        m5n_relu2_quant(dx, daq, das, n, 16.f, 0);
+        check_q32("m5n_relu2_quant", ref, down(daq, n), down(das, n / 32));
+        free_all(dx, dh, daq, das);
+    }
+
+    // m5n_latent_norm_quant (yg + yr, yg, yr)
+    {
+        auto yg = randn((size_t)T * DL), w = randu(DL, .4, 2.3);
+        float *dyg = up(yg), *dw = up(w), *dout = alloc<float>((size_t)T * DL);
+        int8_t* daq = alloc<int8_t>((size_t)T * DL);
+        float* das = alloc<float>((size_t)T * DL / 32);
+        float* yr;
+        CK(cudaHostAlloc(&yr, (size_t)T * DL * 4, cudaHostAllocMapped));
+        float* dyr;
+        CK(cudaHostGetDevicePointer(&dyr, yr, 0));
+        int* dn = alloc<int>(1);
+        const char* what[3] = { "m5n_latent_norm_quant (yg+yr)", "m5n_latent_norm_quant (yg)", "m5n_latent_norm_quant (yr)" };
+        for (int c = 0; c < 3; c++) {
+            const int nm = c == 1 ? 0 : 3;
+            CK(cudaMemcpy(dn, &nm, 4, cudaMemcpyHostToDevice));
+            auto r = randn((size_t)T * DL, .5);
+            for (size_t i = 0; i < r.size(); i++)
+                yr[i] = c == 1 ? NAN : r[i];
+            m5n_latent_norm(c == 2 ? nullptr : dyg, dyr, dn, dw, eps, dout, T, 0);
+            auto ref = down(dout, (size_t)T * DL);
+            m5n_latent_norm_quant(c == 2 ? nullptr : dyg, dyr, dn, dw, eps, daq, das, T, 0);
+            check_q32(what[c], ref, down(daq, (size_t)T * DL), down(das, (size_t)T * DL / 32));
+        }
+        CK(cudaFreeHost(yr));
+        free_all(dyg, dw, dout, daq, das, dn);
+    }
+}
+
+void gemvf2() {
+    const int N1 = 24, N2 = 72, K = D;
+    auto W1 = randn((size_t)N1 * K, .3), W2 = randn((size_t)N2 * K, .3);
+    float *dW1 = up(W1), *dW2 = up(W2);
+    for (int M : { 1, 2, 4, 7 }) {
+        auto X = randn((size_t)M * K);
+        float *dX = up(X), *dY1 = alloc<float>((size_t)M * N1), *dY2 = alloc<float>((size_t)M * N2);
+        m5n_gemvf2(dW1, N1, dY1, dW2, N2, dY2, dX, M, K, 0);
+        auto Y1 = down(dY1, (size_t)M * N1), Y2 = down(dY2, (size_t)M * N2);
+        Err e;
+        for (int m = 0; m < M; m++) {
+            for (int n = 0; n < N1; n++) {
+                double s = 0;
+                for (int k = 0; k < K; k++)
+                    s += (double)W1[(size_t)n * K + k] * X[(size_t)m * K + k];
+                e.add(Y1[(size_t)m * N1 + n], s);
+            }
+            for (int n = 0; n < N2; n++) {
+                double s = 0;
+                for (int k = 0; k < K; k++)
+                    s += (double)W2[(size_t)n * K + k] * X[(size_t)m * K + k];
+                e.add(Y2[(size_t)m * N2 + n], s);
+            }
+        }
+        char name[64];
+        snprintf(name, sizeof(name), "m5n_gemvf2 M %d", M);
+        result(name, e, 1e-5);
+        // Single-matrix mode (N2 = 0: router / iw)
+        m5n_gemvf2(dW1, N1, dY1, nullptr, 0, nullptr, dX, M, K, 0);
+        auto Y1s = down(dY1, (size_t)M * N1);
+        long bad_s = 0;
+        for (size_t i = 0; i < Y1s.size(); i++)
+            bad_s += Y1s[i] != Y1[i];
+        snprintf(name, sizeof(name), "m5n_gemvf2 single-mat M %d", M);
+        count(name, bad_s, (long)Y1s.size());
+        free_all(dX, dY1, dY2);
+    }
+    CK(cudaFree(dW1)); CK(cudaFree(dW2));
+}
+
+void gdp_fused() {
+    constexpr int GQ = GH * GK, GKW = GH * GN * GK, GVW = GH * GN * GV, GC = GQ + GKW + GVW;
+    struct Seg {
+        int slot, n, sbuf, ckpt;
+    };
+    const Seg sg[] = { { 0, 4, 2, 0 }, { 2, 2, 1, 0 }, { 4, 5, 0, -1 }, { 1, 3, 0, 1 }, { 3, 1, 0, -1 } };
+    const int nseg = 5, nslot = 5, n2 = 3, nc = 2, nb = 4;
+    const float eps = 1e-5f;
+    auto hm = make_unique<Meta>();
+    Meta& m = *hm;
+    meta_init(m);
+    m.n2 = n2, m.nc = nc, m.nb = nb, m.nseg = nseg, m.T = 0;
+    for (int s = 0; s < nseg; s++) {
+        m.s0[s] = m.T, m.sn[s] = sg[s].n, m.sslot[s] = sg[s].slot, m.sbuf[s] = sg[s].sbuf, m.ckpt[s] = sg[s].ckpt, m.poff[s] = 0;
+        for (int i = 0; i < sg[s].n; i++, m.T++)
+            m.pos[m.T] = 100 + i, m.slot[m.T] = sg[s].slot, m.tseg[m.T] = s;
+    }
+    const int T = m.T, nbuf = (int)sbuf_first(nslot, n2, nc, nb);
+    const size_t SS = (size_t)GH * GK * GV, sstride = SS + 32, cstride = (size_t)3 * GC + 16;
+
+    auto q = randn((size_t)T * GQ), k = randn((size_t)T * GKW), v = randn((size_t)T * GVW);
+    auto a = randn((size_t)T * GH, 1.5), b = randn((size_t)T * GH * GN, 1.5), z = randn((size_t)T * GH * GV, 2);
+    auto cq = randn((size_t)GQ * 4, .5), ck = randn((size_t)GKW * 4, .5), cv = randn((size_t)GVW * 4, .5);
+    auto A_log = randu(GH, -2, 1), dtb = randu(GH, -1, 1), onorm = randu(GH * GV, .4, 2.3);
+    for (int i = 0; i < 6; i++)
+        a[(size_t)rng() % a.size()] = 25;
+    auto S0 = randn(nbuf * sstride, .3), C0 = randn(nbuf * cstride, .3);
+
+    float *dq = up(q), *dk = up(k), *dv = up(v), *da = up(a), *db = up(b), *dz = up(z);
+    float *dcq = up(cq), *dck = up(ck), *dcv = up(cv), *dA = up(A_log), *ddt = up(dtb), *don = up(onorm);
+    float* dy = alloc<float>((size_t)T * GH * GV);
+    int8_t* daq = alloc<int8_t>((size_t)T * GH * GV);
+    float* das = alloc<float>((size_t)T * GH * GV / 32);
+    Meta* dm = alloc<Meta>(1);
+    CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
+
+    for (int f = 0; f < 3; f++) {
+        vector<uint8_t> hs(nbuf * sstride * fbytes(f));
+        for (size_t i = 0; i < nbuf * sstride; i++)
+            fput(hs.data(), i, f, S0[i]);
+
+        // run both float output and fused quant32 output
+        void* dS = up(hs);
+        float* dC = up(C0);
+        m5n_gdp_fused(dq, dk, dv, da, db, dz, dcq, dck, dcv, dA, ddt, don, eps, dC, cstride, dS, f, sstride, dy, nullptr, nullptr, T, dm,
+                      0);
+        CK(cudaDeviceSynchronize());
+        auto y = down(dy, (size_t)T * GH * GV);
+        auto hs1 = down((uint8_t*)dS, hs.size());
+        auto hc1 = down(dC, C0.size());
+        CK(cudaFree(dS)); CK(cudaFree(dC));
+
+        dS = up(hs);
+        dC = up(C0);
+        m5n_gdp_fused(dq, dk, dv, da, db, dz, dcq, dck, dcv, dA, ddt, don, eps, dC, cstride, dS, f, sstride, nullptr, daq, das, T, dm, 0);
+        CK(cudaDeviceSynchronize());
+        auto aq = down(daq, (size_t)T * GH * GV);
+        auto as = down(das, (size_t)T * GH * GV / 32);
+        CK(cudaFree(dS)); CK(cudaFree(dC));
+
+        // host double-precision reference (conv4+SiLU -> L2 -> GDP -> gate_norm)
+        vector<double> wantS(nbuf * sstride), wantC(C0.begin(), C0.end());
+        vector<char> exactS(nbuf * sstride, 1), exactC(nbuf * cstride, 1);
+        for (size_t i = 0; i < wantS.size(); i++)
+            wantS[i] = fget(hs.data(), i, f);
+        Err ey, es, ec;
+        for (int s = 0; s < nseg; s++) {
+            const int slot = sg[s].slot, cnt = sbuf_count(slot, n2, nc, nb);
+            const size_t first = sbuf_first(slot, n2, nc, nb);
+            auto sbuf_i = [&](int ahead) { return (first + (sg[s].sbuf + ahead) % cnt) * sstride; };
+            auto cbuf_i = [&](int ahead) { return (first + (sg[s].sbuf + ahead) % cnt) * cstride; };
+            vector<double> St(SS), Ct(3 * GC);
+            for (size_t i = 0; i < SS; i++)
+                St[i] = wantS[sbuf_i(0) + i];
+            for (size_t i = 0; i < 3 * GC; i++)
+                Ct[i] = wantC[cbuf_i(0) + i];
+            for (int t = m.s0[s]; t < m.s0[s] + m.sn[s]; t++) {
+                // conv4 + SiLU on q, k, v
+                vector<double> qc(GQ), kc(GKW), vc(GVW);
+                auto conv_step = [&](const vector<float>& in, size_t in_off, int C, const vector<float>& cw, size_t tail_off,
+                                     vector<double>& out) {
+                    for (int c = 0; c < C; c++) {
+                        double t0 = Ct[tail_off + c], t1 = Ct[tail_off + C + c], t2 = Ct[tail_off + 2 * C + c];
+                        double x = in[in_off + c];
+                        double o = cw[c * 4] * t0 + cw[c * 4 + 1] * t1 + cw[c * 4 + 2] * t2 + cw[c * 4 + 3] * x;
+                        Ct[tail_off + c] = t1;
+                        Ct[tail_off + C + c] = t2;
+                        Ct[tail_off + 2 * C + c] = x;
+                        out[c] = o * sig(o);
+                    }
+                };
+                conv_step(q, (size_t)t * GQ, GQ, cq, 0, qc);
+                conv_step(k, (size_t)t * GKW, GKW, ck, 3 * GQ, kc);
+                conv_step(v, (size_t)t * GVW, GVW, cv, 3 * (GQ + GKW), vc);
+
+                // L2 head norm on qc (GH x GK) and kc (GH*GN x GK)
+                auto l2n = [](vector<double>& x, int heads) {
+                    for (int h = 0; h < heads; h++) {
+                        double ss = 0;
+                        for (int i = 0; i < GK; i++)
+                            ss += x[h * GK + i] * x[h * GK + i];
+                        const double rs = 1.0 / sqrt(ss + 1e-6);
+                        for (int i = 0; i < GK; i++)
+                            x[h * GK + i] *= rs;
+                    }
+                };
+                l2n(qc, GH);
+                l2n(kc, GH * GN);
+
+                // GDP + gate_norm per head
+                for (int h = 0; h < GH; h++) {
+                    double* M = &St[(size_t)h * GK * GV];
+                    const double xa = a[(size_t)t * GH + h] + dtb[h], sp = xa > 20 ? xa : log1p(exp(xa));
+                    const double decay = exp(-exp((double)A_log[h]) * sp);
+                    for (int x = 0; x < GN; x++) {
+                        const double* kk = &kc[(h * GN + x) * GK];
+                        const double* vv = &vc[(h * GN + x) * GV];
+                        const double beta = sig(b[((size_t)t * GH + h) * GN + x]);
+                        if (!x)
+                            for (int i = 0; i < GK * GV; i++)
+                                M[i] *= decay;
+                        for (int j = 0; j < GV; j++) {
+                            double mem = 0;
+                            for (int i = 0; i < GK; i++)
+                                mem += M[i * GV + j] * kk[i];
+                            const double e = beta * (vv[j] - mem);
+                            for (int i = 0; i < GK; i++)
+                                M[i * GV + j] += kk[i] * e;
+                        }
+                    }
+                    double gx[GV], ss = 0;
+                    for (int j = 0; j < GV; j++) {
+                        double o = 0;
+                        for (int i = 0; i < GK; i++)
+                            o += M[i * GV + j] * qc[h * GK + i];
+                        const double ov = o / sqrt((double)GK);
+                        const double zv = z[((size_t)t * GH + h) * GV + j];
+                        gx[j] = ov * zv * sig(zv);
+                        ss += gx[j] * gx[j];
+                    }
+                    const double rs = 1.0 / sqrt(ss / GV + eps);
+                    for (int j = 0; j < GV; j++)
+                        ey.add(y[((size_t)t * GH + h) * GV + j], gx[j] * rs * onorm[h * GV + j]);
+                }
+
+                const int kq = t - m.s0[s] - sg[s].ckpt;
+                const bool last = t == m.s0[s] + m.sn[s] - 1;
+                if (last || (sg[s].ckpt >= 0 && kq >= 0)) {
+                    const int ah = last ? 0 : kq + 1;
+                    for (size_t i = 0; i < SS; i++) {
+                        const size_t x = sbuf_i(ah) + i;
+                        wantS[x] = St[i];
+                        exactS[x] = 0;
+                    }
+                    for (size_t i = 0; i < 3 * GC; i++) {
+                        const size_t x = cbuf_i(ah) + i;
+                        wantC[x] = Ct[i];
+                        exactC[x] = 0;
+                    }
+                }
+            }
+        }
+
+        long changedS = 0, changedC = 0;
+        for (size_t i = 0; i < wantS.size(); i++) {
+            const double got = fget(hs1.data(), i, f);
+            if (exactS[i])
+                changedS += got != wantS[i];
+            else
+                es.add(got, wantS[i]);
+        }
+        for (size_t i = 0; i < wantC.size(); i++) {
+            if (exactC[i])
+                changedC += hc1[i] != C0[i];
+            else
+                ec.add(hc1[i], wantC[i]);
+        }
+
+        char name[96];
+        snprintf(name, sizeof(name), "m5n_gdp_fused y, state format %d", f);
+        result(name, ey, 3e-5);
+        snprintf(name, sizeof(name), "m5n_gdp_fused quant32, state format %d", f);
+        check_q32(name, y, aq, as);
+        snprintf(name, sizeof(name), "m5n_gdp_fused S & ckpts, format %d", f);
+        result(name, es, f == 0 ? 2e-5 : f == 1 ? 1e-3 : 8e-3);
+        snprintf(name, sizeof(name), "m5n_gdp_fused ctail & ckpts, format %d", f);
+        result(name, ec, 1e-6);
+        snprintf(name, sizeof(name), "m5n_gdp_fused untouched S+ctail, fmt %d", f);
+        count(name, changedS + changedC, (long)(wantS.size() + wantC.size()));
+    }
+    free_all(dq, dk, dv, da, db, dz, dcq, dck, dcv, dA, ddt, don, dy, daq, das, dm);
+}
+
+// ---- chunk-parallel WY prefill GDP (T >= 64) — multi-segment (WY + tail + ckpt + short) + long 4096-token horizon
+
+void gdp_wy() {
+    auto unit = [](vector<float>& x, int hd) {
+        for (size_t r = 0; r < x.size() / hd; r++) {
+            double ss = 0;
+            for (int i = 0; i < hd; i++)
+                ss += (double)x[r * hd + i] * x[r * hd + i];
+            for (int i = 0; i < hd; i++)
+                x[r * hd + i] = (float)(x[r * hd + i] / sqrt(ss));
+        }
+    };
+
+    // 1. Multi-segment mixed wave (T = 144):
+    //    seg 0: 7 (short, offset 0) -> forces seg 1 to unaligned offset 7
+    //    seg 1: 37 (offset 7: 2 WY chunks + 5 tail)
+    //    seg 2: 16 (offset 44: exact 1 WY chunk, 0 tail)
+    //    seg 3: 20 (offset 60, ckpt=17: >= 16 with ckpt -> scalar fallback + checkpoints)
+    //    seg 4: 64 (offset 80: 4 WY chunks)
+    {
+        struct Seg {
+            int slot, n, sbuf, ckpt;
+        };
+        const Seg sg[] = { { 3, 7, 0, -1 }, { 0, 37, 2, -1 }, { 4, 16, 0, -1 }, { 1, 20, 1, 17 }, { 2, 64, 0, -1 } };
+        const int nseg = 5, nslot = 5, n2 = 3, nc = 2, nb = 4;
+        auto hm = make_unique<Meta>();
+        Meta& m = *hm;
+        meta_init(m);
+        m.n2 = n2, m.nc = nc, m.nb = nb, m.nseg = nseg, m.T = 0;
+        for (int s = 0; s < nseg; s++) {
+            m.s0[s] = m.T, m.sn[s] = sg[s].n, m.sslot[s] = sg[s].slot, m.sbuf[s] = sg[s].sbuf, m.ckpt[s] = sg[s].ckpt, m.poff[s] = 0;
+            for (int i = 0; i < sg[s].n; i++, m.T++)
+                m.pos[m.T] = 100 + i, m.slot[m.T] = sg[s].slot, m.tseg[m.T] = s;
+        }
+        const int T = m.T, nbuf = (int)sbuf_first(nslot, n2, nc, nb);
+        const size_t SS = (size_t)GH * GK * GV, stride = SS + 32;
+
+        auto q = randn((size_t)T * GH * GK), k = randn((size_t)T * GH * GN * GK), v = randn((size_t)T * GH * GN * GV);
+        auto a = randn((size_t)T * GH, 1.5), b = randn((size_t)T * GH * GN, 1.5), A_log = randu(GH, -2, 1), dtb = randu(GH, -1, 1);
+        unit(q, GK);
+        unit(k, GK);
+        for (int i = 0; i < 16; i++)
+            a[(size_t)rng() % a.size()] = 25;
+        float *dq = up(q), *dk = up(k), *dv = up(v), *da = up(a), *db = up(b), *dA = up(A_log), *ddt = up(dtb);
+        float* dy = alloc<float>((size_t)T * GH * GV);
+        Meta* dm = alloc<Meta>(1);
+        CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
+        auto S0 = randn(nbuf * stride, .3);
+
+        for (int f = 0; f < 3; f++) {
+            vector<uint8_t> hs(nbuf * stride * fbytes(f));
+            for (size_t i = 0; i < nbuf * stride; i++)
+                fput(hs.data(), i, f, S0[i]);
+            void* dS = up(hs);
+            m5n_gdp(dq, dk, dv, da, db, dA, ddt, dS, f, stride, dy, T, dm, 0);
+            CK(cudaDeviceSynchronize());
+            auto y = down(dy, (size_t)T * GH * GV);
+            auto hs1 = down((uint8_t*)dS, hs.size());
+
+            vector<double> want(nbuf * stride);
+            vector<char> exact(nbuf * stride, 1);
+            for (size_t i = 0; i < want.size(); i++)
+                want[i] = fget(hs.data(), i, f);
+            Err ey, es;
+            for (int s = 0; s < nseg; s++) {
+                const int slot = sg[s].slot, cnt = sbuf_count(slot, n2, nc, nb);
+                const size_t first = sbuf_first(slot, n2, nc, nb);
+                auto buf = [&](int ahead) { return (first + (sg[s].sbuf + ahead) % cnt) * stride; };
+                vector<double> St(SS);
+                for (size_t i = 0; i < SS; i++)
+                    St[i] = want[buf(0) + i];
+                for (int t = m.s0[s]; t < m.s0[s] + m.sn[s]; t++) {
+                    for (int h = 0; h < GH; h++) {
+                        double* M = &St[(size_t)h * GK * GV];
+                        const double xa = a[(size_t)t * GH + h] + dtb[h], sp = xa > 20 ? xa : log1p(exp(xa));
+                        const double decay = exp(-exp((double)A_log[h]) * sp);
+                        for (int x = 0; x < GN; x++) {
+                            const float* kk = &k[(((size_t)t * GH + h) * GN + x) * GK];
+                            const float* vv = &v[(((size_t)t * GH + h) * GN + x) * GV];
+                            const double beta = sig(b[((size_t)t * GH + h) * GN + x]);
+                            if (!x)
+                                for (int i = 0; i < GK * GV; i++)
+                                    M[i] *= decay;
+                            for (int j = 0; j < GV; j++) {
+                                double mem = 0;
+                                for (int i = 0; i < GK; i++)
+                                    mem += M[i * GV + j] * kk[i];
+                                const double e = beta * (vv[j] - mem);
+                                for (int i = 0; i < GK; i++)
+                                    M[i * GV + j] += kk[i] * e;
+                            }
+                        }
+                        for (int j = 0; j < GV; j++) {
+                            double o = 0;
+                            for (int i = 0; i < GK; i++)
+                                o += M[i * GV + j] * q[((size_t)t * GH + h) * GK + i];
+                            ey.add(y[((size_t)t * GH + h) * GV + j], o / sqrt((double)GK));
+                        }
+                    }
+                    const int kq = t - m.s0[s] - sg[s].ckpt;
+                    const bool last = t == m.s0[s] + m.sn[s] - 1;
+                    if (last || (sg[s].ckpt >= 0 && kq >= 0))
+                        for (size_t i = 0; i < SS; i++) {
+                            const size_t x = buf(last ? 0 : kq + 1) + i;
+                            want[x] = St[i];
+                            exact[x] = 0;
+                        }
+                }
+            }
+
+            long changed = 0;
+            for (size_t i = 0; i < want.size(); i++) {
+                const double got = fget(hs1.data(), i, f);
+                if (exact[i])
+                    changed += got != want[i];
+                else
+                    es.add(got, want[i]);
+            }
+            char name[64];
+            snprintf(name, sizeof(name), "m5n_gdp WY T %d y, format %d", T, f);
+            result(name, ey, 2e-3);
+            snprintf(name, sizeof(name), "m5n_gdp WY T %d state/ckpts, fmt %d", T, f);
+            result(name, es, f == 0 ? 2e-3 : f == 1 ? 2e-3 : 8e-3);
+            snprintf(name, sizeof(name), "m5n_gdp WY T %d untouched, fmt %d", T, f);
+            count(name, changed, (long)want.size());
+            CK(cudaFree(dS));
+        }
+        free_all(dq, dk, dv, da, db, dA, ddt, dy, dm);
+    }
+
+    // 2. Long-horizon drift check (T = 4096 = 256 consecutive WY chunks, 4 sampled heads vs FP64 reference, sfmt 0 and 2)
+    {
+        const int T = 4096;
+        auto hm = make_unique<Meta>();
+        Meta& m = *hm;
+        meta_init(m);
+        m.n2 = 0, m.nc = 0, m.nb = 1, m.nseg = 1, m.T = T;
+        m.s0[0] = 0, m.sn[0] = T, m.sslot[0] = 0, m.sbuf[0] = 0, m.ckpt[0] = -1, m.poff[0] = 0;
+        for (int i = 0; i < T; i++)
+            m.pos[i] = i, m.slot[i] = 0, m.tseg[i] = 0;
+        const size_t SS = (size_t)GH * GK * GV;
+        auto q = randn((size_t)T * GH * GK), k = randn((size_t)T * GH * GN * GK), v = randn((size_t)T * GH * GN * GV);
+        auto a = randn((size_t)T * GH, 1.5), b = randn((size_t)T * GH * GN, 1.5), A_log = randu(GH, -3, 0.5), dtb = randu(GH, -2, 0.5);
+        unit(q, GK);
+        unit(k, GK);
+        float *dq = up(q), *dk = up(k), *dv = up(v), *da = up(a), *db = up(b), *dA = up(A_log), *ddt = up(dtb);
+        float* dy = alloc<float>((size_t)T * GH * GV);
+        Meta* dm = alloc<Meta>(1);
+        CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
+        auto S0 = randn(SS, .3);
+
+        for (int f : { 0, 2 }) {
+            vector<uint8_t> hs(SS * fbytes(f));
+            for (size_t i = 0; i < SS; i++)
+                fput(hs.data(), i, f, S0[i]);
+            void* dS = up(hs);
+            m5n_gdp(dq, dk, dv, da, db, dA, ddt, dS, f, SS, dy, T, dm, 0);
+            CK(cudaDeviceSynchronize());
+            auto y = down(dy, (size_t)T * GH * GV);
+            auto hs1 = down((uint8_t*)dS, hs.size());
+            CK(cudaFree(dS));
+
+            Err ey, es;
+            for (int h : { 0, 7, 15, 23 }) {
+                vector<double> M(GK * GV);
+                for (int i = 0; i < GK * GV; i++)
+                    M[i] = fget(hs.data(), (size_t)h * GK * GV + i, f);
+                for (int t = 0; t < T; t++) {
+                    const double xa = a[(size_t)t * GH + h] + dtb[h], sp = xa > 20 ? xa : log1p(exp(xa));
+                    const double decay = exp(-exp((double)A_log[h]) * sp);
+                    for (int x = 0; x < GN; x++) {
+                        const float* kk = &k[(((size_t)t * GH + h) * GN + x) * GK];
+                        const float* vv = &v[(((size_t)t * GH + h) * GN + x) * GV];
+                        const double beta = sig(b[((size_t)t * GH + h) * GN + x]);
+                        if (!x)
+                            for (int i = 0; i < GK * GV; i++)
+                                M[i] *= decay;
+                        for (int j = 0; j < GV; j++) {
+                            double mem = 0;
+                            for (int i = 0; i < GK; i++)
+                                mem += M[i * GV + j] * kk[i];
+                            const double e = beta * (vv[j] - mem);
+                            for (int i = 0; i < GK; i++)
+                                M[i * GV + j] += kk[i] * e;
+                        }
+                    }
+                    for (int j = 0; j < GV; j++) {
+                        double o = 0;
+                        for (int i = 0; i < GK; i++)
+                            o += M[i * GV + j] * q[((size_t)t * GH + h) * GK + i];
+                        ey.add(y[((size_t)t * GH + h) * GV + j], o / sqrt((double)GK));
+                    }
+                }
+                for (int i = 0; i < GK * GV; i++)
+                    es.add(fget(hs1.data(), (size_t)h * GK * GV + i, f), M[i]);
+            }
+            char name[64];
+            snprintf(name, sizeof(name), "m5n_gdp WY T 4096 y, format %d", f);
+            result(name, ey, 3e-3);
+            snprintf(name, sizeof(name), "m5n_gdp WY T 4096 final S, format %d", f);
+            result(name, es, f == 0 ? 3e-3 : 1e-2);
+        }
+        free_all(dq, dk, dv, da, db, dA, ddt, dy, dm);
+    }
+}
+
+void conv_silu_par() {
+    constexpr int GQ = GH * GK, GKW = GH * GN * GK, GVW = GH * GN * GV, GC = GQ + GKW + GVW;
+    struct Seg {
+        int slot, n, sbuf, ckpt;
+    };
+    // 1. Multi-segment stress test crossing 64-token tile boundaries:
+    //   [0,4) ckpt on slot 0 | [4,62) mid-tile 0 | [62,65) crosses tile 0->1 w/ ckpt on slot 1
+    //   [65,66) len 1 | [66,128) ends at tile 2 | [128,192) exact full tile (fast path direct tail)
+    //   [192,193) len 1 at tile 3 | [193,255) mid-tile 3 | [255,257) len 2 crossing tile 3->4 w/ ckpt on slot 2
+    //   [257,457) multi-tile long segment
+    const Seg sg[] = {
+        { 0, 4, 2, 0 },   { 3, 58, 0, -1 }, { 1, 3, 1, 0 }, { 4, 1, 0, -1 }, { 5, 62, 0, -1 },
+        { 6, 64, 0, -1 }, { 7, 1, 0, -1 },  { 8, 62, 0, -1 }, { 2, 2, 1, 0 }, { 9, 200, 0, -1 },
+    };
+    const int nseg = (int)(sizeof(sg) / sizeof(sg[0])), nslot = 10, n2 = 3, nc = 2, nb = 4;
+    auto hm = make_unique<Meta>();
+    Meta& m = *hm;
+    meta_init(m);
+    m.n2 = n2, m.nc = nc, m.nb = nb, m.nseg = nseg, m.T = 0;
+    for (int s = 0; s < nseg; s++) {
+        m.s0[s] = m.T, m.sn[s] = sg[s].n, m.sslot[s] = sg[s].slot, m.sbuf[s] = sg[s].sbuf, m.ckpt[s] = sg[s].ckpt, m.poff[s] = 0;
+        for (int i = 0; i < sg[s].n; i++, m.T++)
+            m.pos[m.T] = 50 + i, m.slot[m.T] = sg[s].slot, m.tseg[m.T] = s;
+    }
+    const int T = m.T, nbuf = (int)sbuf_first(nslot, n2, nc, nb);
+    const size_t tstride = (size_t)3 * GC + 16;   // mirrors sC stride across slots/buffers
+    Meta* dm = alloc<Meta>(1);
+    CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
+
+    struct Case {
+        const char* tag;
+        int C;
+        size_t off;
+    };
+    const Case cases[] = { { "GQ", GQ, 0 }, { "GKW", GKW, (size_t)3 * GQ } };
+
+    auto tail0 = randn((size_t)nbuf * tstride, .5);
+    float* dtail = up(tail0);
+    float* dtmp = alloc<float>((size_t)T * D);   // exact x scratch capacity in rt/m5n.h
+
+    auto want_tail = tail0;
+    for (const auto& cs : cases) {
+        const int C = cs.C;
+        auto x = randn((size_t)T * C, 1.2);
+        auto w = randn((size_t)C * 4, .4);
+        float *dx = up(x), *dw = up(w);
+
+        m5n_conv_silu_par(dx, dtail + cs.off, tstride, dw, dtmp, T, C, dm, 0);
+        CK(cudaDeviceSynchronize());
+        auto got_x = down(dx, (size_t)T * C);
+
+        // Reference on host
+        vector<double> ref_x((size_t)T * C);
+        for (int s = 0; s < nseg; s++) {
+            const int slot = m.sslot[s], sb = m.s0[s], sn = m.sn[s];
+            const size_t bf = sbuf_first(slot, n2, nc, nb);
+            const int bc = sbuf_count(slot, n2, nc, nb);
+            const size_t b0 = (bf + m.sbuf[s]) * tstride + cs.off;
+            vector<float> h0(C), h1(C), h2(C);
+            for (int c = 0; c < C; c++) {
+                h0[c] = want_tail[b0 + c];
+                h1[c] = want_tail[b0 + C + c];
+                h2[c] = want_tail[b0 + (size_t)2 * C + c];
+            }
+            for (int i = 0; i < sn; i++) {
+                const int t = sb + i;
+                for (int c = 0; c < C; c++) {
+                    const float in = x[(size_t)t * C + c];
+                    const double o = (double)w[(size_t)c * 4] * h0[c] + (double)w[(size_t)c * 4 + 1] * h1[c] +
+                                     (double)w[(size_t)c * 4 + 2] * h2[c] + (double)w[(size_t)c * 4 + 3] * in;
+                    h0[c] = h1[c];
+                    h1[c] = h2[c];
+                    h2[c] = in;
+                    ref_x[(size_t)t * C + c] = o * sig(o);
+                }
+                for (int h = 0; h < C / GK; h++) {
+                    double ss = 0;
+                    for (int d = 0; d < GK; d++) {
+                        const double v = ref_x[(size_t)t * C + h * GK + d];
+                        ss += v * v;
+                    }
+                    const double sc = 1.0 / sqrt(ss + 1e-6);
+                    for (int d = 0; d < GK; d++)
+                        ref_x[(size_t)t * C + h * GK + d] *= sc;
+                }
+                if (m.ckpt[s] >= 0 && i >= m.ckpt[s] && i < sn - 1) {
+                    const int ahead = i - m.ckpt[s] + 1;
+                    const size_t bk = (bf + (m.sbuf[s] + ahead) % bc) * tstride + cs.off;
+                    for (int c = 0; c < C; c++) {
+                        want_tail[bk + c] = h0[c];
+                        want_tail[bk + C + c] = h1[c];
+                        want_tail[bk + (size_t)2 * C + c] = h2[c];
+                    }
+                }
+            }
+            for (int c = 0; c < C; c++) {
+                want_tail[b0 + c] = h0[c];
+                want_tail[b0 + C + c] = h1[c];
+                want_tail[b0 + (size_t)2 * C + c] = h2[c];
+            }
+        }
+
+        Err ex;
+        for (size_t i = 0; i < got_x.size(); i++)
+            ex.add(got_x[i], ref_x[i]);
+        char name[64];
+        snprintf(name, sizeof(name), "m5n_conv_silu_par T %d %s", T, cs.tag);
+        result(name, ex, 1e-5);
+        CK(cudaFree(dx));
+        CK(cudaFree(dw));
+    }
+
+    // The gq and gk tails, checkpoints, and untouched padding/buffers (gv's tail too) must match bit-for-bit
+    auto got_tail = down(dtail, tail0.size());
+    long bad_tail = 0;
+    for (size_t i = 0; i < want_tail.size(); i++)
+        bad_tail += got_tail[i] != want_tail[i];
+    count("m5n_conv_silu_par tails+ckpts+untouched", bad_tail, (long)want_tail.size());
+
+    CK(cudaFree(dtail));
+    CK(cudaFree(dtmp));
+    CK(cudaFree(dm));
+
+    // 2. Single-tile exact (T = 64) and prefill-sized (T = 5398) single-segment check with GKW
+    for (int TL : { 64, 5398 }) {
+        auto h2 = make_unique<Meta>();
+        Meta& m2 = *h2;
+        meta_init(m2);
+        m2.n2 = 0, m2.nc = 0, m2.nb = 1, m2.nseg = 1, m2.T = TL;
+        m2.s0[0] = 0, m2.sn[0] = TL, m2.sslot[0] = 0, m2.sbuf[0] = 0, m2.ckpt[0] = -1, m2.poff[0] = 0;
+        for (int i = 0; i < TL; i++)
+            m2.pos[i] = i, m2.slot[i] = 0, m2.tseg[i] = 0;
+        Meta* dm2 = alloc<Meta>(1);
+        CK(cudaMemcpy(dm2, &m2, meta_bytes(m2), cudaMemcpyHostToDevice));
+        const int C = GKW;
+        auto x = randn((size_t)TL * C, 1.2), w = randn((size_t)C * 4, .4), tl = randn((size_t)3 * C, .5);
+        float *dx = up(x), *dw = up(w), *dtl = up(tl), *dtmp2 = alloc<float>((size_t)TL * D);
+        m5n_conv_silu_par(dx, dtl, (size_t)3 * C, dw, dtmp2, TL, C, dm2, 0);
+        CK(cudaDeviceSynchronize());
+        auto gx = down(dx, (size_t)TL * C), gtl = down(dtl, (size_t)3 * C);
+
+        Err ex;
+        for (int t : { 0, 1, 2, 3, 63, TL > 64 ? 64 : 32, TL > 64 ? 65 : 33, TL - 2, TL - 1 }) {
+            for (int h = 0; h < C / GK; h++) {
+                double buf[GK], ss = 0;
+                for (int d = 0; d < GK; d++) {
+                    const int c = h * GK + d;
+                    auto raw = [&](int u) { return u < 0 ? tl[(size_t)(3 + u) * C + c] : x[(size_t)u * C + c]; };
+                    const double o = (double)w[(size_t)c * 4] * raw(t - 3) + (double)w[(size_t)c * 4 + 1] * raw(t - 2) +
+                                     (double)w[(size_t)c * 4 + 2] * raw(t - 1) + (double)w[(size_t)c * 4 + 3] * raw(t);
+                    buf[d] = o * sig(o);
+                    ss += buf[d] * buf[d];
+                }
+                const double sc = 1.0 / sqrt(ss + 1e-6);
+                for (int d = 0; d < GK; d++)
+                    ex.add(gx[(size_t)t * C + h * GK + d], buf[d] * sc);
+            }
+        }
+        long bad_tl = 0;
+        for (int r = 0; r < 3; r++)
+            for (int c = 0; c < C; c++)
+                bad_tl += gtl[(size_t)r * C + c] != x[(size_t)(TL - 3 + r) * C + c];
+        char name[64];
+        snprintf(name, sizeof(name), "m5n_conv_silu_par T %d GKW", TL);
+        result(name, ex, 1e-5);
+        snprintf(name, sizeof(name), "m5n_conv_silu_par T %d tail exact", TL);
+        count(name, bad_tl, (long)(3 * C));
+        CK(cudaFree(dx));
+        CK(cudaFree(dw));
+        CK(cudaFree(dtl));
+        CK(cudaFree(dtmp2));
+        CK(cudaFree(dm2));
+    }
+}
+
+// ---- stress-test m5n_idx_score (non-multiple-of-32 nq=131, non-zero t0=17, boundary nq=16,
+// multi-segment crossing inside one 32-query block, pos < ITOP skip, odd cap, and sentinel out-of-bounds check)
+
+void idx_score_stress() {
+    vector<Seq> sq(2);
+    const int ctxs[2] = { 3072, 2200 };
+    int npage = 0;
+    for (int i = 0; i < 2; i++)
+        npage += (ctxs[i] + KP - 1) / KP;
+    vector<int> perm(npage + 4);
+    std::iota(perm.begin(), perm.end(), 0);
+    std::shuffle(perm.begin(), perm.end(), rng);
+    for (int i = 0, n = 0; i < 2; i++) {
+        sq[i].ctx = ctxs[i];
+        for (int p = 0; p < (ctxs[i] + KP - 1) / KP; p++)
+            sq[i].pages.push_back(perm[n++]);
+        sq[i].K = randn((size_t)ctxs[i] * AD);
+        sq[i].V = randn((size_t)ctxs[i] * AD);
+        sq[i].IK = randn((size_t)ctxs[i] * ID);
+    }
+    const size_t pool = perm.size() * M5N_PAGE;
+    auto hm = make_unique<Meta>();
+    Meta& m = *hm;
+    Meta* dm = alloc<Meta>(1);
+    float *dk = alloc<float>(MTX * AD), *dv = alloc<float>(MTX * AD), *dik = alloc<float>(MTX * ID);
+    const int T = 160;
+    auto iq = randn((size_t)T * IH * ID), iw = randu((size_t)T * IH, .05, 1);
+    for (int t = 0; t < T; t++)
+        for (int h = 0; h < IH; h++)
+            iw[t * IH + h] *= (t % 3 == 2 && h == 1 ? -1.f : 1.f) / sqrtf(512.f);
+    // Include very small q values to exercise q_lo * 2048 scaling
+    for (int d = 0; d < ID; d++)
+        iq[17 * IH * ID + d] *= 1e-3f;
+    float *diq = up(iq), *diw = up(iw);
+
+    const float SENT = -777.25f;
+    struct Case {
+        const char* tag;
+        int t0, nq, cap;
+    };
+    const Case cases[] = {
+        { "nq131_cap3200", 17, 131, 3200 },
+        { "nq16_cap3200", 0, 16, 3200 },
+        { "nq35_oddcap", 80, 35, 3199 },
+    };
+
+    for (int kvt : { KV_F16, KV_BF16, KV_F32, KV_E4M3 }) {
+        void* pages = alloc<uint8_t>(pool * kv_bytes(kvt));
+        CK(cudaMemset(pages, 0xff, pool * kv_bytes(kvt)));
+        for (int i = 0; i < 2; i++) {
+            step_meta(m, sq, { { i, 0, sq[i].ctx } });
+            CK(cudaMemcpy(dk, sq[i].K.data(), sq[i].K.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dv, sq[i].V.data(), sq[i].V.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dik, sq[i].IK.data(), sq[i].IK.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
+            m5n_kv_put(dk, dv, dik, pages, kvt, sq[i].ctx, dm, 0);
+        }
+        auto hp = down((uint8_t*)pages, pool * kv_bytes(kvt));
+        vector<vector<float>> PI(2);
+        for (int i = 0; i < 2; i++) {
+            PI[i].resize((size_t)sq[i].ctx * ID);
+            for (int p = 0; p < sq[i].ctx; p++) {
+                const size_t pg = sq[i].pages[p / KP] * M5N_PAGE;
+                for (int d = 0; d < ID; d++)
+                    PI[i][(size_t)p * ID + d] = fget(hp.data(), pg + (size_t)KP * 2 * AD + (size_t)(p % KP) * ID + d, kvt);
+            }
+        }
+        // Step with seg 0 (seq 0, p=2850..2944) and seg 1 (seq 1, p=2020..2084, crosses 2048 inside block!)
+        step_meta(m, sq, { { 0, 2850, 95 }, { 1, 2020, 65 } });
+        CK(cudaMemcpy(dm, &m, meta_bytes(m), cudaMemcpyHostToDevice));
+
+        Err esc;
+        long oob = 0, oob_all = 0;
+        for (const Case& c : cases) {
+            vector<float> init((size_t)c.nq * c.cap, SENT);
+            float* dsc = up(init);
+            m5n_idx_score(diq, diw, pages, kvt, dsc, c.cap, c.t0, c.nq, dm, 0);
+            auto sc = down(dsc, init.size());
+            for (int qi = 0; qi < c.nq; qi++) {
+                const int t = c.t0 + qi, p = m.pos[t];
+                if (p < NSEL) {
+                    for (int j = 0; j < c.cap; j++, oob_all++)
+                        oob += sc[(size_t)qi * c.cap + j] != SENT;
+                    continue;
+                }
+                const float* ik = PI[m.slot[t]].data();
+                for (int j = 0; j <= p; j++) {
+                    double ref = 0;
+                    for (int h = 0; h < IH; h++) {
+                        double dot = 0;
+                        for (int d = 0; d < ID; d++)
+                            dot += (double)iq[((size_t)t * IH + h) * ID + d] * ik[(size_t)j * ID + d];
+                        ref += iw[t * IH + h] * std::max(dot, 0.);
+                    }
+                    esc.add(sc[(size_t)qi * c.cap + j], ref);
+                }
+                for (int j = p + 1; j < c.cap; j++, oob_all++)
+                    oob += sc[(size_t)qi * c.cap + j] != SENT;
+            }
+            CK(cudaFree(dsc));
+        }
+        char name[96];
+        snprintf(name, sizeof(name), "m5n_idx_score stress, KV format %d", kvt);
+        result(name, esc, kvt == KV_F32 ? 1e-3 : 2e-6);
+        snprintf(name, sizeof(name), "m5n_idx_score untouched, KV format %d", kvt);
+        count(name, oob, oob_all);
+        CK(cudaFree(pages));
+    }
+    CK(cudaFree(dm));
+    CK(cudaFree(dk));
+    CK(cudaFree(dv));
+    CK(cudaFree(dik));
+    CK(cudaFree(diq));
+    CK(cudaFree(diw));
+}
+
 int main() {
     residual();
     gate_norm();
@@ -769,6 +1648,12 @@ int main() {
     gdp();
     attention();
     ffn();
+    quant_fusions();
+    gemvf2();
+    gdp_fused();
+    gdp_wy();
+    conv_silu_par();
+    idx_score_stress();
     CK(cudaDeviceSynchronize());
     printf("failures: %d\n", failures);
     return failures != 0;
