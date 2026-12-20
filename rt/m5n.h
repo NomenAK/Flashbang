@@ -1561,8 +1561,16 @@ struct Model {
             mo.ord.push_back(k);
         std::sort(mo.ord.begin(), mo.ord.end(), [&](int i, int j) { return mo.used[i] < mo.used[j]; });
 
-        // few misses: each expert's rows in chunks over the workers, up to 12 (whole panels of 64 columns each)
+        // few misses: each expert's rows in chunks over the workers, up to 12 (whole panels of 64 columns each); a
+        // decoding step's in the fewest rounds of the largest chunk (an item's own cost about a quarter panel), the
+        // fewest chunks of those
         mo.C = std::clamp(workers / std::max(n, 1), 1, DL / 64);
+        float best = 1e30f;
+        for (int c = 1; T <= HOST_T && c <= DL / 64; c++) {
+            const float x = (float)((n * c + workers - 1) / workers) * ((DL / 64 + c - 1) / c + 0.25f);
+            if (x < best)
+                best = x, mo.C = c;
+        }
         if (inputs)
             routing_inputs(mo, l, T);
     }
