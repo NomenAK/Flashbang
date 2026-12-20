@@ -1032,6 +1032,17 @@ struct Model {
         op_edit(ys, D, lw.ffn_edit, T, D, st);
     }
 
+    // one lot k of nl resident lots of a long step (T > MOE_T); lot 0 also plans the lots, quantizes zl into xq and
+    // initializes yg
+    void moe_lot(int l, int T, cudaStream_t st, int k, int nl) {
+        const int LA = (int)am();
+        if (!k)
+            m5n_lot_plan(ids, rslot, T, LA, nl, lcnt, lgb, lng, lgs, loff, lrn, ppos, rows, st);
+        moe_pass(l, T, st, zl, nullptr, wts, nullptr, nullptr, 0, LA,
+                 { lng + k, lgs + (size_t)k * NE, loff + (size_t)k * (NE + 1), rows + (size_t)k * LA, lrn, k * LA }, !k, xq);
+        m5n_lot_gather(yd, ppos, wts, yg, T, k * LA, LA, lrn, !k, st);
+    }
+
     // the routed experts on the GPU into yg: the resident ones, or (slab) a stream batch's nb, in slab's slots by smap, of
     // nr rows (adding to yg); a step longer than MOE_T in passes of MOE_T tokens, each with a plan of its own (a stream
     // batch in one pass when its rows fit a pass's). xp: a batch's plan from the CPU (xpd's layout; nr rows, adding to nu
@@ -1047,12 +1058,8 @@ struct Model {
         }
         if (!slab && T > MOE_T) {   // the resident experts of a long step: in lots of experts, each read once
             const int LA = (int)am(), nl = (T * TOPK + LA - 1) / LA;
-            m5n_lot_plan(ids, rslot, T, LA, nl, lcnt, lgb, lng, lgs, loff, lrn, ppos, rows, st);
-            for (int k = 0; k < nl; k++) {
-                moe_pass(l, T, st, zl, nullptr, wts, nullptr, nullptr, 0, LA,
-                         { lng + k, lgs + (size_t)k * NE, loff + (size_t)k * (NE + 1), rows + (size_t)k * LA, lrn, k * LA }, !k, xq);
-                m5n_lot_gather(yd, ppos, wts, yg, T, k * LA, LA, lrn, !k, st);
-            }
+            for (int k = 0; k < nl; k++)
+                moe_lot(l, T, st, k, nl);
             return;
         }
         float* out = slab ? xyg : yg;
@@ -1911,8 +1918,10 @@ struct Pipe {
     // bundles copied an item each, the rest read from the files straight into the staging by one item, all their reads in
     // flight at once. The h2d stream uploads them once the part's previous batch has run, the compute stream plans the
     // batch and runs it after the resident experts (xj) and the previous batch, adding to yg; the combine waits for the
-    // last. Called by count while it runs: count and xj have not completed, so edges from them hold
-    void stream_experts(Step* s, Model* m, int l, int T, const shared_ptr<Model::Stream>& xr, Job* count, Job* xj, Job* cb,
+    // last. With nl > 1 (long steps: lot 0 already ran ahead of xj), remaining resident lots 1 .. nl - 1 interleave one
+    // per ring wave of H batches so later H2D uploads overlap resident compute instead of stalling behind the first H.
+    // Called by count while it runs: count and xj have not completed, so edges from them hold
+    void stream_experts(Step* s, Model* m, int l, int T, const shared_ptr<Model::Stream>& xr, Job* count, Job* xj, Job* cb, int nl = 0,
                         const shared_ptr<PreRun>& pr = {}) {
         static constexpr int H = Model::XRH, B = Model::XRB;
         XCache* xc = m->xc;
@@ -2010,6 +2019,17 @@ struct Pipe {
         const bool do_pref = !xc->full && nbat > H && dram_cap >= (size_t)n * sb * 2;
 
         Job* prev = xj;
+        int next_lot = 1;
+        auto emit_lot = [&](int k) {
+            Job* gl = add_job(s, m->g, K_EXPERTS, l, 0);
+            gl->gpu = [m, l, T, k, nl](Job&, void* st) { m->moe_lot(l, T, (cudaStream_t)st, k, nl); };
+            edge(prev, gl);
+            prev = gl;
+        };
+        auto flush_lots = [&] {
+            while (next_lot < nl)
+                emit_lot(next_lot++);
+        };
         Job *upp[H] = {}, *exq[H] = {};
         vector<Job*> rds(nbat, nullptr);
         for (int first = 0, b = 0; first < n; first += B, b++) {
@@ -2146,6 +2166,10 @@ struct Pipe {
                 edge(plan_j, up);
             if (exq[h])
                 edge(exq[h], up);
+            if (!cp)   // non-CPU-planned fallback overwrites ppos / rows, so finish any remaining resident lots first
+                flush_lots();
+            else if (b > 0 && b % H == 0 && next_lot < nl)
+                emit_lot(next_lot++);
             Job* ex = add_job(s, m->g, K_EXPERTS, l);
             ex->gpu = [=](Job&, void* st) {
                 const auto q = (cudaStream_t)st;
@@ -2162,6 +2186,7 @@ struct Pipe {
             prev = ex;
         }
 
+        flush_lots();
         if (prev != xj)
             edge(prev, cb);
         s->left += (int)(s->jobs.size() - before);
@@ -2519,7 +2544,8 @@ struct Pipe {
             // a MoE block's routing and ldown ahead of its mixer: its CPU leg overlaps the mixer, the shared expert and
             // the resident experts
             Job* cpu_sum = nullptr;
-            Job* xj = nullptr;                       // the prefill stream's join: the resident experts done, the routing known
+            Job* xj = nullptr;                       // the prefill stream's join: the resident experts (or lot 0) done, the routing known
+            int xnl = 0;                             // > 1: interleave resident lots 1 .. xnl - 1 with stream waves on m->g
             auto cbh = make_shared<Job*>(nullptr);   // the combine, for the stream's jobs made while the step runs
             if (is_moe(l)) {
                 const bool leg = (int)m->xc->L[l].ex.size() < NE;
@@ -2574,11 +2600,20 @@ struct Pipe {
                     if (do_stream) {
                         // the prefill's stream: the routing in a job of its own (count), which adds the stream's jobs
                         const int rows = m->xc->prefill_rows ? m->xc->prefill_rows : m->xc->min_rows;
+                        const int cand_nl = !m->xc->L[l].ex.empty() && T > Model::MOE_T && T > m->graph_max
+                                                ? (T * TOPK + (int)Model::am() - 1) / (int)Model::am()
+                                                : 0;
+                        xnl = cand_nl > 1 ? cand_nl : 0;
                         Job* count = add_job(s, m->cpu, K_ROUTE, l);
                         count->urgent = true;
                         edge(to_cpu, count);
-                        xj = add_job(s, m->cpu, K_ROUTE, l);
-                        xj->prep = [](Job& j) { j.items = 0; };
+                        if (xnl > 1) {
+                            // keep the join on m->g so ex[0] launches right behind lot 0 on stream 0 without a CPU hop
+                            xj = gpu(*m, K_ROUTE, l, [](cudaStream_t) {});
+                        } else {
+                            xj = add_job(s, m->cpu, K_ROUTE, l);
+                            xj->prep = [](Job& j) { j.items = 0; };
+                        }
                         edge(count, xj);
                         count->cpu = [=, this](Job&, int) {
                             if (pr) {
@@ -2590,7 +2625,7 @@ struct Pipe {
                             }
                             auto xr = make_shared<Model::Stream>();
                             m->routing(*mo, l, T, nw, false, rows, xr.get(), false);
-                            stream_experts(s, m, l, T, xr, count, xj, *cbh, pr);
+                            stream_experts(s, m, l, T, xr, count, xj, *cbh, xnl, pr);
                         };
 
                         // the CPU experts' inputs in a job of their own: count releases the stream's reads first
@@ -2640,11 +2675,14 @@ struct Pipe {
 
             Job* gx = nullptr;
             if (is_moe(l) && !m->xc->L[l].ex.empty()) {
-                gx = gpu(*m, K_EXPERTS, l,
-                         [m, l, T](cudaStream_t q) { m->run(l * 8 + 2, T, q, [=](cudaStream_t sq) { m->moe(l, T, sq); }); });
+                if (xnl > 1)
+                    gx = gpu(*m, K_EXPERTS, l, [m, l, T, xnl](cudaStream_t q) { m->moe_lot(l, T, q, 0, xnl); });
+                else
+                    gx = gpu(*m, K_EXPERTS, l,
+                             [m, l, T](cudaStream_t q) { m->run(l * 8 + 2, T, q, [=](cudaStream_t sq) { m->moe(l, T, sq); }); });
                 edge(rt, gx);
                 if (xj)
-                    edge(gx, xj);   // the stream adds to yg after the resident experts wrote it
+                    edge(gx, xj);   // the stream adds to yg after the resident experts (or lot 0) wrote it
             }
 
             Job* cb = gpu(*m, K_COMBINE, l, [m, l, T](cudaStream_t q) { m->run(l * 8 + 3, T, q, [=](cudaStream_t sq) { m->combine(l, T, sq); }); });
