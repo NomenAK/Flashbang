@@ -1151,10 +1151,11 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
 - **upload / hybrid**: misses are uploaded on demand into LRU slots (hybrid: only for steps with a prompt segment of
   at least `expert_upload_min` tokens). `expert_upload_rows` / `expert_prefill_rows` leave thin misses on the CPU.
   M5N's hybrid (its default, with `prefill_balance`, `expert_prefill_rows` 32, `expert_spares` 2 and, where experts
-  spill, steps of 8192 tokens) streams instead: a step of at least `expert_upload_min` prompt tokens sends its misses of at least
-  `expert_prefill_rows` rows through a ring of 4 parts of 8 bundle slots in VRAM (batched direct reads into pinned
-  slots, through the DRAM cache), which the GPU runs as resident experts while the CPU takes the rest; promotions stay
-  on. HY's hybrid (its default, with `prefill_balance`) streams too, on every GPU: 2.10.
+  spill, steps of 8192 tokens) streams instead: a step of at least `expert_upload_min` prompt tokens sends its misses of
+  at least `expert_prefill_rows` rows (halved, down to `expert_upload_rows`, for steps of at most 2048 tokens so short
+  prompts balance the GPU ring against CPU experts) through a ring of 4 parts of 8 bundle slots in VRAM (batched direct
+  reads into pinned slots, through the DRAM cache), which the GPU runs as resident experts while the CPU takes the rest;
+  promotions stay on. HY's hybrid (its default, with `prefill_balance`) streams too, on every GPU: 2.10.
   `expert_host_copies` keeps uploaded bundles in DRAM so evictions need no d2h copy. Promotions are off.
 - **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (M5N's, without a gate, `[up | down]`;
   `expert_dram_mib` split evenly; -1, the

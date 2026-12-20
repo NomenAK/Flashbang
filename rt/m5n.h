@@ -2598,8 +2598,12 @@ struct Pipe {
                         nw += c->workers;
                     Job* rd_trig = to_cpu;
                     if (do_stream) {
-                        // the prefill's stream: the routing in a job of its own (count), which adds the stream's jobs
-                        const int rows = m->xc->prefill_rows ? m->xc->prefill_rows : m->xc->min_rows;
+                        // the prefill's stream: the routing in a job of its own (count), which adds the stream's jobs. Short prompt
+                        // steps (<= 2 * MOE_T) leave the GPU idle while CPU experts saturate on medium misses, so halve
+                        // expert_prefill_rows there
+                        int rows = m->xc->prefill_rows ? m->xc->prefill_rows : m->xc->min_rows;
+                        if (m->xc->prefill_rows && T <= 2 * Model::MOE_T)
+                            rows = std::max(m->xc->min_rows, rows / 2);
                         const int cand_nl = !m->xc->L[l].ex.empty() && T > Model::MOE_T && T > m->graph_max
                                                 ? (T * TOPK + (int)Model::am() - 1) / (int)Model::am()
                                                 : 0;

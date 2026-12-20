@@ -288,7 +288,8 @@ struct Config {
             "upload/hybrid: minimum routed rows per missing expert to upload it; smaller experts compute on CPU (1: upload every miss)");
         add("expert_prefill_rows", "0", "restart", "Caches", "int", "",
             "upload/hybrid: override expert_upload_rows for steps with a prompt segment at least expert_upload_min tokens long (0: use "
-            "expert_upload_rows; Hy4.1 Flash: the split that ends the stream and the CPU together)");
+            "expert_upload_rows; Mistral 5 Nano defaults to 32 and halves a nonzero value on steps up to 2048 tokens; Hy4.1 Flash: the "
+            "split that ends the stream and the CPU together)");
         add("expert_host_copies", "0", "restart", "Caches", "bool", "",
             "upload/hybrid: keep uploaded experts in the DRAM cache and skip copying evictions back while their host copy remains (uses "
             "expert_dram_mib for both GPU and CPU experts; ignored with expert_preload_all)");
