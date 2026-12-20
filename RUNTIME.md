@@ -1050,7 +1050,8 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   93.6% of 1536, GLM Q2 84.8 and 86.3% of 512, Flash Next Q3 95.0 and 99.0% of 200.
 - **upload / hybrid**: misses are uploaded on demand into LRU slots (hybrid: only for steps with a prompt segment of
   at least `expert_upload_min` tokens). `expert_upload_rows` / `expert_prefill_rows` leave thin misses on the CPU.
-  M5N's hybrid streams instead: a step of at least `expert_upload_min` prompt tokens sends its misses of at least
+  M5N's hybrid (its default, with `prefill_balance`, `expert_prefill_rows` 32, `expert_spares` 2 and, where experts
+  spill, steps of 8192 tokens) streams instead: a step of at least `expert_upload_min` prompt tokens sends its misses of at least
   `expert_prefill_rows` rows through a ring of 4 parts of 8 bundle slots in VRAM (batched direct reads into pinned
   slots, through the DRAM cache), which the GPU runs as resident experts while the CPU takes the rest; promotions stay
   on.

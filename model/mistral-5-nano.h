@@ -40,5 +40,7 @@ inline constexpr ModelInfo mistral5_nano = {
     .arch = Arch::M5N,
     .shape = { m5n::D, m5n::NL, m5n::FF, m5n::GH, m5n::AH, 1, m5n::NV },
     .image_pad = 10,
-    .defaults = "mtp 0",   // its drafts pay only for one or two streams, and their VRAM costs experts at any load
+    // its drafts pay only for one or two streams, and their VRAM costs experts at any load; a long prompt streams the
+    // experts the GPUs miss through VRAM (RUNTIME.md 6.3) in steps of 8192 tokens where experts spill (main.cpp)
+    .defaults = "mtp 0; expert_policy hybrid; prefill_balance 1; expert_prefill_rows 32; expert_spares 2",
 };

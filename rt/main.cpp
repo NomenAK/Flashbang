@@ -1398,7 +1398,8 @@ int main(int argc, char** argv) {
     const bool dream35 = info == &qwen4_35b && dreamer && cfg.b("dream");   // Residual view paints the 35B from the drafter's taps
     const bool want_df = cfg.b("dflash") || (cfg.s("dflash") == "auto" && (info == &qwen38_flash_next || info == &muse_glimmer15 || A::glm || dream35));
     // longer prompt steps (their workspaces too): every expert read serves more rows. GLM's and M5N's where the GPUs hold the
-    // whole model; QFN's also where experts spill, its CPU legs then reading each one a quarter as often (TUNING.md, Prefill).
+    // whole model, M5N's longest where experts spill (its stream runs them on the GPU); QFN's also where experts spill, its
+    // CPU legs then reading each one a quarter as often (TUNING.md, Prefill).
     // QFN's keep 64 logit rows, and 256 tokens with a DFlash2 drafter (its rings hold a window and a step)
     if (A::glm || A::m5n || (A::qfn && !dense && !(cfg.b("mtp") && want_df))) {
         size_t need = 0, have = 0;
@@ -1407,7 +1408,7 @@ int main(int argc, char** argv) {
         for (int d = 0; d < ndev; d++)
             have += gpu_info(gperm[d]).total;
         const int n = cfg.i("step_tokens");
-        step_tokens = std::clamp(n > 0 ? n : A::qfn || need * 1.2 < have ? 1024 : MT, MT, A::m5n ? MTX : 1024);   // GLM's drafter, QFN: 1024
+        step_tokens = std::clamp(n > 0 ? n : A::qfn || need * 1.2 < have ? 1024 : A::m5n ? MTX : MT, MT, A::m5n ? MTX : 1024);   // GLM's drafter, QFN: 1024
         if (!A::qfn)
             step_rows = step_tokens > MT ? MSX : MS;
     }

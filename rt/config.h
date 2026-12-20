@@ -124,7 +124,7 @@ struct Config {
             "a long prompt in chunks of equal size, each at most what a step holds, rather than full ones and a short last one");
         add("step_tokens", "0", "restart", "Scheduling", "int", "",
             "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024, Mistral 5 Nano's to 8192 (0: Flash Next and the 35B "
-            "1024, or 256 with DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else 256): a longer prompt chunk reads "
+            "1024, or 256 with DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else GLM 256 and Mistral 8192): a longer prompt chunk reads "
             "each expert's weights, on a GPU or the CPU, for more rows; above 256 a GLM or Mistral step also holds 128 rows with logits "
             "(drafts), not 64. Bigger workspaces (M5N's GPU experts run in passes of 1024 tokens)");
         add("fp4_parts", "2", "restart", "Scheduling", "int", "",
@@ -275,7 +275,7 @@ struct Config {
         add("expert_policy", "cpu", "restart", "Caches", "choice", "cpu,upload,hybrid",
             "QFN experts the GPU cache misses: computed on the CPU, uploaded to the GPU on demand, or uploaded only for steps with a "
             "long prompt segment (hybrid). Mistral 5 Nano: hybrid streams the misses of a step of at least expert_upload_min prompt "
-            "tokens with at least expert_prefill_rows (else expert_upload_rows) rows through a GPU ring, the rest on the CPU; "
+            "tokens with at least expert_prefill_rows (else expert_upload_rows) rows through a GPU ring, the rest on the CPU (its default); "
             "upload runs the cpu policy");
         add("expert_preload_all", "0", "restart", "Caches", "bool", "",
             "load every expert into immutable DRAM before serving, bypassing expert_dram_mib and its cache (off by itself when they "
