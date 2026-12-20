@@ -418,6 +418,19 @@ python tool\load.py --n 16                                        the same throu
   share grows with the context: 10% at 16K), GDP's recurrence 13%, relu2 and the experts' input quantization 6.6%,
   attention 3%. The indexer has since moved to the tensor cores: scoring and selection for a step of 1024 at 63K
   positions take 5.7 ms a layer on a 3090 instead of 15.4.
+  Mistral 5 Nano Q4 on one RTX 3090 (300 W, PCIe 4 x8) with a Ryzen 9 5950X, its experts spilling to the CPU (`bench
+  --streams 1 --preload wait`, chat prompts of 10.7K and 31.9K tokens of these documents, the expert statistics
+  restored before each run), seconds to the first token and tokens/s decoding after it:
+
+  | | 10.7K | 31.9K |
+  |---|---|---|
+  | `expert_policy cpu`, steps of 256 | 20.3, 55.2 | 59.0, 54.5 |
+  | the defaults: `expert_policy hybrid`, steps of 8192, `prefill_balance`, `expert_spares 2` | 4.7, 57.1 | 12.2, 50.2 |
+  | the same, `kv_format e4m3` | 4.6, 59.1 | 12.1, 51.8 |
+
+  Short prompts decode at 64 tokens/s for one stream and 102 in all for four with the defaults, 67 and 108 with the cpu
+  policy. Where the GPUs hold every expert (the Q2 on a 4090 and a 3090) the stream has nothing to do and the steps stay
+  at 1024 tokens; 8192 there read the 10.7K prompt in 1.79 s instead of 1.52.
   The 35B and Flash Next on a Ryzen 9 5950X (DDR4-3200) with a 4090 and a 3090 (`bench --streams 1 --gen 16 --mtp 0
   --preload wait`, the expert statistics restored before each run), seconds to the first token:
 

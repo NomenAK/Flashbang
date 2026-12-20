@@ -4,6 +4,31 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [0.17.0] - 2026-12-20
+
+### Changed
+
+- **Mistral 5 Nano reads long prompts about five times as fast where its experts spill to the CPU, and decodes
+  faster**, from a series of seven pull requests by NomenAK, measured step by step on an RTX 3090. Thanks, NomenAK! On
+  one RTX 3090 with a Ryzen 9 5950X, the Q4 reads a 10.7K-token prompt in 4.7 s instead of 23 and a 31.9K-token one in
+  12 s instead of 66, and decodes one stream at 64 tokens a second instead of 47 and four at 102 instead of 87. The Q2
+  on a 4090 and a 3090, every expert in VRAM, decodes four streams at 338 instead of 298 and reads the 31.9K prompt in
+  4.4 s instead of 5.4. A long prompt's experts that the GPUs miss and that serve many rows now stream through a ring in
+  VRAM and run there while the CPU takes the rest (`expert_policy hybrid`, Mistral 5 Nano's default), in steps of up to
+  8192 tokens where experts spill (`step_tokens`; 1024 for the other models) and in equal chunks (`prefill_balance`).
+  The routing runs ahead of the mixer, a decode step's GPU work runs as one CUDA graph between CPU legs, fused kernels
+  quantize their own output, a prompt's recurrence runs in chunks on the tensor cores, and the CPU experts work without
+  allocations.
+- CPU experts in MXFP4 (Mistral 5 Nano's Q4, DeepSeek V4.1 Flash) of 1 to 5 rows on AVX-512 VNNI CPUs: a kernel of
+  their own, up to twice as fast.
+- The DRAM expert caches read bundles from the drive straight into place.
+
+### Added
+
+- `kv_format e4m3` for Mistral 5 Nano: half the KV cache's bytes.
+- `expert_spares`: the spare slots per MoE layer that promotions use (0 to 8; Mistral 5 Nano's default 2), fewer
+  leaving room for more resident experts.
+
 ## [0.16.2] - 2026-12-20
 
 ### Added
