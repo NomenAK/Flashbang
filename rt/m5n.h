@@ -1899,7 +1899,7 @@ struct Pipe {
     // batch and runs it after the resident experts (xj) and the previous batch, adding to yg; the combine waits for the
     // last. Called by count while it runs: count and xj have not completed, so edges from them hold
     void stream_experts(Step* s, Model* m, int l, int T, const shared_ptr<Model::Stream>& xr, Job* count, Job* xj, Job* cb) {
-        constexpr int H = Model::XRH, B = Model::XRB;
+        static constexpr int H = Model::XRH, B = Model::XRB;
         XCache* xc = m->xc;
         const size_t before = s->jobs.size(), sb = Model::xr_bytes;
         const int n = (int)xr->e.size(), nbat = (n + B - 1) / B;
