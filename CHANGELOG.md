@@ -4,6 +4,15 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [0.16.2] - 2026-12-20
+
+### Added
+
+- **Residual view with every language model**, beside FLUX 3 Image Klein and beside MOSS-Image: projections for Inkling 2
+  Mini, GLM 5.3 Flash, DeepSeek V4.1 Flash and Muse Glimmer 1.5 (160 to 173 MB with FLUX 3, 19 to 55 MB with
+  MOSS-Image) and for Mistral 5 Nano beside MOSS-Image (25 MB), downloads from its section of the status panel. They are
+  a first pass, and some follow the words more loosely than others: beside FLUX 3, DeepSeek's and GLM's the most.
+
 ## [0.16.1] - 2026-12-19
 
 ### Fixed
