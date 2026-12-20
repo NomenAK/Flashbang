@@ -11,8 +11,8 @@ int main() {
     cpug::g_reg.init();
     const Glue glue = fb::detect_cpu().feats & fb::F_AVX2 ? glue_avx2() : glue_base();
     puts("format,rows,highest,selected,highest_us,rows_us,relative_error,scalar_error,highest_hash,rows_hash");
-    for (Type wt : { T_IQ2_S, T_IQ3_XXS, T_IQ3_S, T_IQ4_XS, T_IQ4_NL, T_Q2_0 }) {
-        const bool down = wt == T_IQ4_NL || wt == T_Q2_0;
+    for (Type wt : { T_IQ2_S, T_IQ3_XXS, T_IQ3_S, T_IQ4_XS, T_IQ4_NL, T_Q2_0, T_MXFP4 }) {
+        const bool down = wt == T_IQ4_NL || wt == T_Q2_0 || wt == T_MXFP4;
         const int K = down ? 640 : 2560, N = down ? 2560 : 640;
         const Type at = down ? T_Q8_0 : T_Q8_K;
         for (int M : { 1, 2, 3, 4, 5, 8, 16, 32, 64 }) {

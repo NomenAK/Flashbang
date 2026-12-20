@@ -1120,31 +1120,28 @@ FB_INLINE void mxfp4_cols(const GemmArgs& g, int n0, const uint8_t* const* ap, f
     }
 }
 
-// unlike drive_direct's fixed RM, picks rm in 1..5 to match the remaining rows (zero wasted lanes)
+// 1 to 5 rows, all in one tile
 static void drive_mxfp4_vnni(const GemmArgs& g) {
     alignas(64) float pan[5][256];
+    const int M = g.m1 - g.m0;
+    const uint8_t* ap[5];
+    for (int i = 0; i < M; i++)
+        ap[i] = g.A + (size_t)(g.m0 + i) * g.lda;
+
     for (int n0 = g.n0; n0 < g.n1; n0 += g.nb) {
-        for (int m0 = g.m0; m0 < g.m1;) {
-            const int rem = g.m1 - m0;
-            const int rm = rem >= 8 || rem == 5 ? 5 : rem >= 6 ? 3 : rem;   // zero wasted rows for every M >= 1
-            const uint8_t* ap[5];
-            for (int i = 0; i < rm; i++)
-                ap[i] = g.A + (size_t)(m0 + i) * g.lda;
-            memset(pan, 0, (size_t)rm * 256 * sizeof(float));
-            if (rm == 1)
-                mxfp4_cols<1, 8>(g, n0, ap, pan);
-            else if (rm == 2)
-                mxfp4_cols<2, 8>(g, n0, ap, pan);
-            else if (rm == 3)
-                mxfp4_cols<3, 4>(g, n0, ap, pan);
-            else if (rm == 4)
-                mxfp4_cols<4, 4>(g, n0, ap, pan);
-            else
-                mxfp4_cols<5, 4>(g, n0, ap, pan);
-            for (int i = 0; i < rm; i++)
-                store_row(g.out, pan[i], g.nb, g.C + (size_t)(m0 + i) * g.ldc + row_bytes(g.out, n0));
-            m0 += rm;
-        }
+        memset(pan, 0, (size_t)M * 256 * sizeof(float));
+        if (M == 1)
+            mxfp4_cols<1, 8>(g, n0, ap, pan);
+        else if (M == 2)
+            mxfp4_cols<2, 8>(g, n0, ap, pan);
+        else if (M == 3)
+            mxfp4_cols<3, 4>(g, n0, ap, pan);
+        else if (M == 4)
+            mxfp4_cols<4, 4>(g, n0, ap, pan);
+        else
+            mxfp4_cols<5, 4>(g, n0, ap, pan);
+        for (int i = 0; i < M; i++)
+            store_row(g.out, pan[i], g.nb, g.C + (size_t)(g.m0 + i) * g.ldc + row_bytes(g.out, n0));
     }
 }
 #endif
@@ -1152,9 +1149,10 @@ static void drive_mxfp4_vnni(const GemmArgs& g) {
 template <class W, class A> void gemm_i8(const GemmArgs& g) {
     const int M = g.m1 - g.m0;
 #if FB_ISA == FB_AVX512VNNI
-    // measured on Zen 4 (7800X3D): direct VNNI beats packed MXFP4 up to 64 rows (expert GEMMs)
+    // measured on Zen 4, Zen 5 and Emerald Rapids: direct takes half the packed path's time for 1 or 2 rows, as long for
+    // 5, and up to 3.5 times as long for 64
     if constexpr (W::id == T_MXFP4 && A::id == T_Q8_0) {
-        if (M <= 64 && g.K % 128 == 0 && g.nb % 8 == 0)
+        if (M > 0 && M <= 5 && g.K % 128 == 0 && g.nb % 8 == 0)
             return drive_mxfp4_vnni(g);
     }
 #endif
