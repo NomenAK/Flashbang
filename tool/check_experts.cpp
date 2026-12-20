@@ -122,8 +122,8 @@ int main() {
         assert(c2.bytes_on(0) == (size_t)20 * 4096);
     }
 
-    // recent() default (layer_balanced=false) matches uncapped decay, while layer_balanced=true preserves per-layer
-    // dram_score total S0 and keeps score above the promotion floor on long steps
+    // recent() default (layer_balanced=false) matches uncapped decay, while layer_balanced=true keeps both dram_score
+    // and long-step score totals at S0 without inflating single-token decode steps past unit weight w[l]
     {
         vector<int> ids;
         ids.reserve(8000 * 10);
@@ -157,13 +157,26 @@ int main() {
         c3_on.seed();
         for (int step = 0; step < 4; step++)
             c3_on.recent(0, ids.data(), (int)ids.size(), 8000);
-        double sum0 = 0, sum1 = 0;
+        double sum0 = 0, sum1 = 0, rsum0 = 0;
         for (int e = 0; e < ExpertCache::NE; e++) {
             sum0 += c3_on.dram_score(0, e);
             sum1 += c3_on.dram_score(1, e);
+            rsum0 += c3_on.score(0, e);
         }
         assert(fabs(sum0 - ExpertCache::S0) < 1e-6 && fabs(sum1 - ExpertCache::S0) < 1e-6);
+        assert(fabs(rsum0 - ExpertCache::S0) < 1e-6);
         assert(c3_on.score(0, 0) > 2.0);
+
+        // T=1 decode: dscale > w[l], so rscale is capped at w[l] (unit weight, no variance inflation) while drec stays S0
+        const double before = c3_on.score(0, 1);
+        const int dec_ids[10] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+        c3_on.recent(0, dec_ids, 10, 1);
+        const double dec1 = exp2((1 + 1 / 32.0) / ExpertCache::HALF);
+        assert(fabs(c3_on.score(0, 1) - (before + 1 + ExpertCache::B) / dec1) < 1e-9);
+        double dsum_dec = 0;
+        for (int e = 0; e < ExpertCache::NE; e++)
+            dsum_dec += c3_on.dram_score(0, e);
+        assert(fabs(dsum_dec - ExpertCache::S0) < 1e-6);
     }
 
     // BlobLru: default (score_gate=false) preserves legacy eviction (by_score evicts without floor gating; !by_score

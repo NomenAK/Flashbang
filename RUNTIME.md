@@ -1123,15 +1123,17 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   resident copy saves, one read of its weights in every step that uses it plus 0.45 of that per routed row (a
   prefill miss of about 9 rows costs about 5 reads, a decode miss 1.5), fading with a half-life of 32 decode steps'
   time (a step of T tokens counts 1 + T / 32, so a long prompt fades as fast as it ran; M5N's `layer_balanced` mode
-  caps that decay step at 16 so multi-thousand-token prefill steps cannot collapse prior scores below the promotion
-  floor). The scores start from the saved statistics and order every fill, so a reconfiguration keeps what was learned.
+  caps that decay step at 16 and caps `rec`'s scale at `dscale` so multi-thousand-token prefill steps neither collapse
+  prior scores nor inflate totals above `S0`, while single-token decode keeps unit weight). The scores start from the
+  saved statistics and order every fill, so a reconfiguration keeps what was learned.
   Promotions (`promote`) run alongside the steps: each layer has up to 8 spare slots (`expert_spares`, default 8; `-1`
   uses 0 when `promote` is off; fewer frees VRAM for more resident experts), and per spare the j-th best non-resident
   expert replaces the j-th worst resident one when their scores differ by more than 1.5 times their noise (the root of
-  their sum), the largest margins first. Bundles go through a 32-bundle pinned ring to the h2d stream, then a patch of
-  `dslot` on the layer's compute stream switches them in (earlier steps keep the old map, later ones the new). Freed
-  slots are spares again after the plan, reused once the steps that may still read them are done (the conductor's
-  fence).
+  their sum), the largest margins first; under `layer_balanced`, plans while sequences decode are paced to at most 4
+  swaps so their host copies do not saturate memory bandwidth beside CPU experts. Bundles go through a 32-bundle pinned
+  ring to the h2d stream, then a patch of `dslot` on the layer's compute stream switches them in (earlier steps keep
+  the old map, later ones the new). Freed slots are spares again after the plan, reused once the steps that may still
+  read them are done (the conductor's fence).
   The constants come from replaying routing dumps (`FB_ROUTES=<file>` writes one) of stories, code, reasoning, chat,
   other languages and agent prompts: half-lives from 32 to 128 do about equally well, the noise multiple trades
   adaptation (1) against churn under load (2), and the swaps per layer and plan are the lever for prefill. No single
@@ -1171,9 +1173,10 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
     to later layers), evictions always pick the lowest `drec` score (including decode), and misses on prompt steps of
     at least 256 tokens skip caching when scored no higher than the cache floor.
   - A promotion takes its hot expert out of DRAM (it moves to the GPU; a `copy` in the timeline, a `load` only when
-    DRAM lacks it and it is read from the files, which bench counts) and copies its cold one back from its slot:
-    d2h into an 8-bundle pinned ring, paced by the hot reads, then an IO worker. Most of those are hit on the CPU
-    later; without it a demoted expert is a file read away even when the cache could hold every CPU expert.
+    DRAM lacks it and it is read from the files, which bench counts; under `layer_balanced`, the DRAM entry is erased
+    after the GPU slot-map patch so concurrent steps before the patch still hit DRAM) and copies its cold one back from
+    its slot: d2h into an 8-bundle pinned ring, paced by the hot reads, then an IO worker. Most of those are hit on the
+    CPU later; without it a demoted expert is a file read away even when the cache could hold every CPU expert.
   - Up to 32 freed bundles (48 on M5N) are returned to a spare pool via a shared-pointer deleter and reused by the
     next loads of their size: fresh pages cost about as much as the read itself.
   - On M5N prefill steps of at least 512 tokens, a transient `PreStage` buffer (up to 128 bundles, at most an eighth

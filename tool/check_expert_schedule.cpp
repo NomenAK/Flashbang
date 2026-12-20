@@ -418,6 +418,109 @@ void check_low_priority_live() {
     }
 }
 
+void check_promote(bool layer_balanced, int max_swaps) {
+    TestGpu gpu;
+    vector<Lane*> gpus = { &gpu };
+    CpuPool pool;
+    pool.q[0].resize(1);
+    pool.q[1].resize(1);
+    CpuLane io(0, "IO", &pool, 0, 1);
+    ExpertCache cache;
+    cache.layer_balanced = layer_balanced;
+    cache.domains({ &io }, 16u << 20);
+    const size_t bytes = 2 * ExpertCache::FF + ExpertCache::D;
+    const size_t stride = (bytes + 4095) / 4096 * 4096;
+    vector<uint8_t> slab(4 * stride), ring(ExpertCache::RING * stride);
+    vector<int> dslot(ExpertCache::NE, -1);
+    vector<int64_t> patch(4 * ExpertCache::PB);
+    cache.ring = ring.data();
+    cache.patch = { patch.data() };
+    for (int l = 0; l < 6; l++) {
+        auto& y = cache.L[l];
+        y.gpu = 0;
+        y.ldg = y.ldd = 1;
+        y.bytes = stride;
+        y.slab = slab.data();
+        y.dslot = dslot.data();
+        y.ex = { 0, 1, -1, -1 };
+        y.slot[0] = 0;
+        y.slot[1] = 1;
+        y.spares = { 2, 3 };
+        cache.w[l] = 1;
+        cache.rec[l * ExpertCache::NE + 0] = 1;
+        cache.rec[l * ExpertCache::NE + 1] = 1;
+        cache.rec[l * ExpertCache::NE + 2] = 20 + l;
+        cache.rec[l * ExpertCache::NE + 3] = 18 + l;
+        for (int e : { 2, 3 })
+            cache.dram[0]->put((uint64_t)l * ExpertCache::NE + e, make_shared<fio::BlobLru::Bytes>(bytes));
+    }
+
+    Step* s = cache.plan_promote(&io, gpus, 1, max_swaps);
+    if (max_swaps <= 0) {
+        assert(!s && cache.n_promo == 0);
+        return;
+    }
+
+    const int expect = std::min(12, max_swaps);
+    assert(s && (int)cache.n_promo == expect);
+    vector<uint64_t> promoted, kept;
+    for (int l = 0; l < 6; l++)
+        for (int e : { 2, 3 })
+            (cache.L[l].slot[e] >= 0 ? promoted : kept).push_back((uint64_t)l * ExpertCache::NE + e);
+    assert((int)promoted.size() == expect && (int)kept.size() == 12 - expect);
+
+    Job* pj = nullptr;
+    int ups = 0, er_jobs = 0;
+    for (auto& j : s->jobs) {
+        if (j->lane == &gpu && j->kind == K_LOAD)
+            pj = j.get();
+        if (j->lane == &gpu && j->kind == K_COPY && j->stream == 1)
+            ups++;
+        if (j->lane == &io && j->kind == K_COPY && j->layer == -1) {
+            assert(j->urgent);
+            er_jobs++;
+        }
+    }
+    assert(pj && ups == expect && er_jobs == (layer_balanced ? 1 : 0));
+
+    submit(s);
+    while (!pool.q[0][0].empty() || std::any_of(gpu.ready.begin(), gpu.ready.end(), [pj](Job* j) { return j != pj; })) {
+        if (!pool.q[0][0].empty()) {
+            Job* j = pool.q[0][0].front().j;
+            pool.q[0][0].pop_front();
+            j->cpu(*j, 0);
+            complete(j);
+        } else {
+            auto it = std::find_if(gpu.ready.begin(), gpu.ready.end(), [pj](Job* j) { return j != pj; });
+            gpu.finish(*it);
+        }
+    }
+
+    assert(pool.q[0][0].empty() && gpu.ready.size() == 1 && gpu.ready.front() == pj);
+    for (uint64_t k : promoted)
+        assert(bool(cache.dram[0]->find(k)) == layer_balanced);
+    gpu.finish(pj);
+    if (layer_balanced) {
+        assert(pool.q[0][0].size() == 1 && pool.q[0][0].front().j->urgent);
+        Job* er = pool.q[0][0].front().j;
+        pool.q[0][0].pop_front();
+        er->cpu(*er, 0);
+        complete(er);
+    }
+
+    assert(pool.q[0][0].empty() && gpu.ready.empty() && s->left == 0);
+    for (uint64_t k : promoted)
+        assert(!cache.dram[0]->find(k));
+    for (uint64_t k : kept)
+        assert(cache.dram[0]->find(k) != nullptr);
+    {
+        lock_guard lock(g_inbox.mu);
+        assert(g_inbox.done.size() == 1 && g_inbox.done.front() == s);
+        g_inbox.done.clear();
+    }
+    delete s;
+}
+
 int main() {
     g_glue = glue_base();
     for (int chunks : { 1, 2, 5, 10 })
@@ -430,5 +533,8 @@ int main() {
                     check_upload(misses, min_rows, resident_first, tokens);
     check_low_priority();
     check_low_priority_live();
-    puts("Expert scheduling: independent CPU phases, CPU/GPU overlap, safe slot reuse and class-2 low priority passed.");
+    check_promote(false, ExpertCache::PB);
+    check_promote(true, ExpertCache::PACE);
+    check_promote(true, 0);
+    puts("Expert scheduling: independent CPU phases, CPU/GPU overlap, promotion pacing, safe slot reuse and class-2 low priority passed.");
 }

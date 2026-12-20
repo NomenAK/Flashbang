@@ -4590,12 +4590,16 @@ int main(int argc, char** argv) {
             edits_pending = false;
         }
 
-        // expert promotions alongside the steps: a plan when the last one is done and every step in flight began after it
+        // expert promotions alongside the steps: a plan when the last one is done and every step in flight began after it.
+        // Under layer_balanced, plans while sequences decode are paced to PACE swaps so their copies stay out of the CPU
+        // experts' memory path
+        const bool decoding = std::any_of(act.begin(), act.end(), [](auto& q) { return q->pending.empty(); });
         if (!dense && !xc.upload && cfg.b("promote") && !pstep && !reconf_pending && !edits_pending) {
             bool clear = true;
             for (auto& f : fl)
                 clear &= !f.s || f.s->id > promo_fence;
-            if (clear && (pstep = xc.plan_promote(&io, gpu, next_id)))
+            const int max_swaps = xc.layer_balanced && decoding ? A::XC::PACE : A::XC::PB;
+            if (clear && (pstep = xc.plan_promote(&io, gpu, next_id, max_swaps)))
                 next_id++, submit(pstep);
         }
 
@@ -4627,7 +4631,6 @@ int main(int argc, char** argv) {
         // while some sequence decodes, prompt work on the last prefill_workers CPU workers (else all of them) and at most
         // prefill_kernels of its kernels in flight on each GPU, as on the GPU an image is made on
         {
-            const bool decoding = std::any_of(act.begin(), act.end(), [](auto& q) { return q->pending.empty(); });
             const int c = decoding ? prefill_workers : 0;
             if (c != pool_cap)
                 cpool.cap(pool_cap = c);

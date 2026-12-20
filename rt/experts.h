@@ -113,7 +113,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     bool upload = false;     // upload or hybrid: misses can be uploaded
     bool spare_slots = true; // CPU policy: spare slots for promotions (INK: none, every expert is resident)
     int max_spares = SP;     // CPU policy: spare slots per layer (0 .. SP, expert_spares)
-    bool layer_balanced = false;   // cap long-step decay, normalize drec per layer to S0, and enable score-gated DRAM caching
+    bool layer_balanced = false;   // cap long-step decay, normalize scores per layer to S0, pace decode promotions, score-gated DRAM
     bool hybrid = false;     // only for steps with a prompt segment of at least min_prefill tokens
     int min_prefill = 128;   // expert_upload_min
     int min_rows = 1;        // expert_upload_rows: fewer routed rows than this compute on the CPU
@@ -165,8 +165,9 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     // by 2^((1 + T / 32) / HALF) a step (rescaled when large). Seeded from cnt (seed); the fills and the promotions order
     // by them. The DRAM caches' prompt misses evict the lowest drec: the same with a step's units divided by its
     // 1 + T / 32 (what a copy in DRAM saves per unit of time). Under layer_balanced (M5N, multi-thousand-token steps), dt
-    // is capped at HALF / 2 and drec is normalized to a constant per-layer total S0 so early layers never lose their DRAM
-    // experts to later layers that have not decayed yet
+    // is capped at HALF / 2, drec is normalized to a constant per-layer total S0 so early layers never lose their DRAM
+    // experts to later layers that have not decayed yet, and rec's step scale is capped at dscale so long prompts keep the
+    // per-layer total bounded by S0 while single-token decode keeps unit weight w[l] for the Poisson threshold Z
     static constexpr double HALF = 32, B = 0.45, S0 = 27 * HALF / 0.6931;
     unique_ptr<double[]> rec{ new double[NL * NE]() };
     unique_ptr<double[]> drec{ new double[NL * NE]() };
@@ -203,8 +204,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             }
             w[l] *= exp2((1 + T / 32.0) / HALF);
         } else {
-            const double dt = 1 + T / 32.0, dt_eff = std::min(dt, HALF / 2);
-            const double dec = exp2(dt_eff / HALF);
+            const double dec = exp2(std::min(1 + T / 32.0, HALF / 2) / HALF);
             uint32_t c[NE] = {};
             for (int i = 0; i < n; i++)
                 c[ids[i]]++;
@@ -213,8 +213,8 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                 if (c[e])
                     utot += 1 + B * c[e];
             if (utot > 0) {
-                const double rscale = w[l] * (dt_eff / dt);
                 const double dscale = w[l] * (dec - 1) * S0 / utot;
+                const double rscale = std::min(w[l], dscale);
                 for (int e = 0; e < NE; e++)
                     if (c[e]) {
                         const double u = 1 + B * c[e];
@@ -874,6 +874,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     // ring of BACK pinned bundles, then an IO worker), one with each hot expert's read
     static constexpr int SP = 8;         // spare slots a layer
     static constexpr int PB = SP * NL;   // swaps a plan at most
+    static constexpr int PACE = 4;       // swaps a plan at most while sequences decode (layer_balanced)
     static constexpr int RING = 32;      // pinned bundles
     static constexpr int BACK = 8;       // pinned bundles of demoted experts
     static constexpr double Z = 1.5;     // noise multiple (lower adapts faster, higher churns less under load)
@@ -881,7 +882,11 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
     uint8_t* back = nullptr;             // BACK pinned bundles (DRAM caches only)
     vector<int64_t*> patch;              // per GPU: 2 * PB (address, value) pairs, mapped pinned
 
-    Step* plan_promote(Lane* io, vector<GpuLane*>& gpu, uint32_t id) {
+    template <class G> Step* plan_promote(Lane* io, const vector<G*>& gpu, uint32_t id, int max_swaps = PB) {
+        const int lim = std::min(max_swaps, PB);
+        if (lim <= 0)
+            return nullptr;
+
         struct Cand {
             double gap;
             int l, h, c;
@@ -924,6 +929,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         s->t0 = now_ns();
         vector<int> np(gpu.size(), 0);
         vector<vector<Job*>> ups(gpu.size());
+        vector<vector<pair<int, uint64_t>>> erased(gpu.size());   // layer_balanced: hot keys dropped from DRAM after op_patch
         vector<Job*> sent;              // every upload in plan order: a ring bundle is read again after its last upload
         vector<Job*> kept;              // every demoted bundle's copy into DRAM, in plan order
         vector<pair<int, int>> freed;   // (layer, slot): spares after this plan
@@ -931,7 +937,7 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         Job* prev = nullptr;   // the reads one after another: one IO worker's memory bandwidth, the rest free for the steps
         for (auto& y : L)
             stride = std::max(stride, (y.bytes + 4095) / 4096 * 4096);
-        for (int n = 0; n < (int)cs.size() && n < PB; n++) {
+        for (int n = 0; n < (int)cs.size() && n < lim; n++) {
             const int l = cs[n].l, h = cs[n].h, c = cs[n].c;
             Layer& y = L[l];
             const int to = y.spares.back(), from = y.slot[c];
@@ -951,9 +957,11 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
                     read_bundle(y, h, buf);
                     n_promo_read++;
                 }
-                if (!full)
+                if (!full && !layer_balanced)
                     dram[dom(h)]->erase((uint64_t)l * NE + h);
             };
+            if (!full && layer_balanced)
+                erased[y.gpu].push_back({ dom(h), (uint64_t)l * NE + h });
 
             Job* up = add_job(s, gpu[y.gpu], K_COPY, l, 1);
             up->what = C_XIN;
@@ -1014,6 +1022,15 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
             pj->gpu = [p = patch[g], n = 2 * np[g]](Job&, void* st) { op_patch(p, n, (cudaStream_t)st); };
             for (Job* up : ups[g])
                 edge(up, pj);
+            if (!erased[g].empty()) {
+                Job* er = add_job(s, io, K_COPY, -1);
+                er->urgent = true;
+                er->cpu = [this, keys = std::move(erased[g])](Job&, int) {
+                    for (auto [d, k] : keys)
+                        dram[d]->erase(k);
+                };
+                edge(pj, er);
+            }
         }
 
         return s;
