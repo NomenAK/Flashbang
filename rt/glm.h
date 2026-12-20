@@ -121,6 +121,7 @@ struct Model {
     float* hxf;   // the CPU experts' input rows
     float* hyr;   // their sum (mapped: the combine reads it)
     float* hlogits = nullptr;
+    float* hmind = nullptr;   // rows of the residual for Residual view (last stage)
     float* hwts;
     int *hids, *hpos;
     Meta* hm;
@@ -282,7 +283,7 @@ struct Model {
 
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
-        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) : 0;
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) + (g_mind.wanted() ? Mind::STEP * (size_t)DR : 0) : 0;
         return (T2 * (DR + D * 2 + 3 * TOPK * NL) + head) * 4 + sizeof(Meta) + (4u << 20) + (qfn::dflash ? Df::pinned_bytes(last) : 0);
     }
 
@@ -400,6 +401,8 @@ struct Model {
             hcval = hp(LMAX * CCAP, "staging: sampling candidates");
             hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
             hccnt = (int*)hp(LMAX, "staging: sampling candidates");
+            if (g_mind.wanted())
+                hmind = hp(Mind::STEP * (size_t)DR, "staging: Residual view");
         }
         if (df_on())
             df.staging(hp, l0 == 0);
@@ -621,6 +624,13 @@ struct Model {
                 fclose(f);
             }
         }
+    }
+
+    // n rows of the residual r as the head reads them before its norm, the mean of their copies, into x (Residual view)
+    static void mix(const float* r, float* x, int n) {
+        for (int t = 0; t < n; t++, r += DR, x += D)
+            for (int i = 0; i < D; i++)
+                x[i] = 0.25f * (r[i] + r[D + i] + r[2 * D + i] + r[3 * D + i]);
     }
 
     void head(int nlog, cudaStream_t st) {
@@ -1274,6 +1284,13 @@ struct Pipe {
         bool cand = qfn::sample_cands && nsample > 0;
         for (Seg& g : sg)
             cand &= !g.sample || g.sq->plain(Model::CAND_K);
+
+        if (h->hmind)
+            prev = qfn::mind_rows(s, h, stages[0]->cpu, sg, tok, T, D, prev,
+                [h](int a, int n, cudaStream_t q) {
+                    CK(cudaMemcpyAsync(h->hmind, h->R + (size_t)a * DR, (size_t)n * DR * 4, cudaMemcpyDeviceToHost, q));
+                },
+                [h](float* x, int n) { Model::mix(h->hmind, x, n); });
 
         Job* seed = nullptr;   // the DFlash2 drafter's context, behind the head
         auto df_seed = [&](Job* after) {

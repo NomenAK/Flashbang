@@ -65,7 +65,8 @@ tool\checks.bat                                    unit checks (C++, CUDA, JS); 
   else the 9B's 4096). Both with the LoRAs of `--image-loras`. The rows the maps are fitted on: `FB_DFLASH_DUMP=<file>`
   (the taps, RUNTIME.md 8) and, of a dense model, `FB_MIND_DUMP=<file>`, which appends every row of its last layer
   before the norm (int32 position, token and slot, then the f32 row) as it runs, e.g. over a file of prompts in `--mode
-  bench`; of Mistral 5 Nano the same, each row its head's read before the norm.
+  bench`; of Mistral 5 Nano, GLM, DeepSeek (with `FB_DSF_FULL_PREFILL=1`, or a prompt's early rows are missing) and
+  Inkling the same, each row its head's read before the norm.
 - **Accuracy experiments**: formats are settings, e.g. `--mode test --kv-format e4m3` or `--state-format f16`.
 - **API**: with a live front end, `python tool/check_chat.py` (OpenAI SDK: sampling, stops, usage, reasoning, a
   streamed tool loop). `python tool/check_session.py --model qfn --out <new folder> --expect-reuse` starts a front

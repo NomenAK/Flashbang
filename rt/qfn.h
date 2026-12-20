@@ -373,6 +373,57 @@ struct Seg {
     int cbin = -1;           // its drafts are copied, with this calibration bin (-1: the model's)
 };
 
+// Residual view's rows (rt/mind.h) of a step of T tokens on h, the last stage's model, after prev: down(a, n, st) brings what
+// the head reads of rows a .. a + n - 1 to the host, mix(x, n) makes their D floats a row of it. The followed sequence's last
+// rows go to g_mind, with FB_MIND_DUMP every row to its file; the head goes after the job returned
+template <class M>
+Job* mind_rows(Step* s, M* h, CpuLane* cpu, const vector<Seg>& sg, shared_ptr<vector<int>> tok, int T, int D, Job* prev,
+               function<void(int, int, cudaStream_t)> down, function<void(float*, int)> mix) {
+    auto rows = [&](int a, int n, function<void(const float*)> use) {
+        Job* d = add_job(s, h->g, K_HEAD, -1);
+        d->gpu = [=](Job&, void* st) { down(a, n, (cudaStream_t)st); };
+        edge(prev, d);
+        prev = d;
+        Job* c = add_job(s, cpu, K_HEAD, -1);
+        c->cpu = [=](Job&, int) {
+            vector<float> x((size_t)n * D);
+            mix(x.data(), n);
+            use(x.data());
+        };
+        edge(d, c);
+        return c;
+    };
+
+    const uint32_t id = g_mind.id;
+    int r = 0;
+    for (const Seg& g : sg) {
+        r += (int)g.tok.size();
+        if (!id || g.sq->id != id)
+            continue;
+
+        const int n = std::min((int)g.tok.size(), Mind::STEP), a = r - n;
+        rows(a, n, [=](const float* x) { g_mind.put(id, h->hm->pos + a, tok->data() + a, x, n); });
+        break;
+    }
+
+    for (int a = 0; Mind::dump() && a < T; a += Mind::STEP) {   // (one buffer: a piece after the other)
+        const int n = std::min(T - a, Mind::STEP);
+        prev = rows(a, n, [=](const float* x) {
+            static std::mutex mu;
+            lock_guard l(mu);
+            if (FILE* f = fopen(Mind::dump(), "ab")) {
+                for (int t = 0; t < n; t++) {
+                    const int32_t q[3] = { h->hm->pos[a + t], (*tok)[a + t], h->hm->slot[a + t] };
+                    fwrite(q, 4, 3, f);
+                    fwrite(x + (size_t)t * D, 4, D, f);
+                }
+                fclose(f);
+            }
+        });
+    }
+    return prev;
+}
+
 // The DFlash2 drafter (dflash; rt/dflash_ops.h, RUNTIME.md 2.1) of shape S, in one wave's view of a stage (m: ModelT,
 // dn::Model; their gemm, lm head, logits, sampling candidates, tensors and graphs): every stage taps the target layers it
 // holds; the last turns every row of every step into context K and V in its slot's ring and, after sampling, runs a block

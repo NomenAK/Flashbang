@@ -356,6 +356,42 @@
       "source": ""
     },
     {
+      "key": "residual-view-ink-flux3k",
+      "file": "residual-view-ink-flux3k.bin",
+      "url": "https://huggingface.co/StuartRiffle/FLUX-3-Image-Klein-Flashbang/resolve/b6e8ce8e0ace6063f8e6beb9587ef3533ce4e5d2/residual-view-ink-flux3k.bin",
+      "size": 159590436,
+      "sha256": "abcedee39818d18bb0a95f6380c72b16a1e2c166d7635b14db29896a25a66573",
+      "core": 159590436,
+      "source": ""
+    },
+    {
+      "key": "residual-view-glm-flux3k",
+      "file": "residual-view-glm-flux3k.bin",
+      "url": "https://huggingface.co/StuartRiffle/FLUX-3-Image-Klein-Flashbang/resolve/b6e8ce8e0ace6063f8e6beb9587ef3533ce4e5d2/residual-view-glm-flux3k.bin",
+      "size": 165095460,
+      "sha256": "2c39ff18f026838ea42e764e7d00edfd828190c49da3dccdba081ad1201c9b77",
+      "core": 165095460,
+      "source": ""
+    },
+    {
+      "key": "residual-view-dsf-flux3k",
+      "file": "residual-view-dsf-flux3k.bin",
+      "url": "https://huggingface.co/StuartRiffle/FLUX-3-Image-Klein-Flashbang/resolve/b6e8ce8e0ace6063f8e6beb9587ef3533ce4e5d2/residual-view-dsf-flux3k.bin",
+      "size": 168241188,
+      "sha256": "7e2ae10d99c7c3927f5c2ea756676270be7e55d40a1cf5b610b984c528836831",
+      "core": 168241188,
+      "source": ""
+    },
+    {
+      "key": "residual-view-glimmer-flux3k",
+      "file": "residual-view-glimmer-flux3k.bin",
+      "url": "https://huggingface.co/StuartRiffle/FLUX-3-Image-Klein-Flashbang/resolve/b6e8ce8e0ace6063f8e6beb9587ef3533ce4e5d2/residual-view-glimmer-flux3k.bin",
+      "size": 172959780,
+      "sha256": "634e2ff1a4ce25a3d27ad9d2a88bca478d3b0b08a51519fa8092b6e1f6083bdd",
+      "core": 172959780,
+      "source": ""
+    },
+    {
       "key": "residual-view-35b-moss",
       "file": "residual-view-35b-moss.bin",
       "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/4b26e7dcc5fbc391258d3179d588991299f297e5/residual-view-35b-moss.bin",
@@ -380,6 +416,51 @@
       "size": 41975820,
       "sha256": "ee1fecba76985d67662daad182c1d896ead2af1672c7ca9ea7eebcbf3e4be3b5",
       "core": 41975820,
+      "source": ""
+    },
+    {
+      "key": "residual-view-m5n-moss",
+      "file": "residual-view-m5n-moss.bin",
+      "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/56a3b9e17347f269d6b026d2bfa6b97d268dd075/residual-view-m5n-moss.bin",
+      "size": 25198604,
+      "sha256": "507c82316df893eee20825552c72549b47c3e4f2b5c6f78c1b6df2aa8ab52c18",
+      "core": 25198604,
+      "source": ""
+    },
+    {
+      "key": "residual-view-ink-moss",
+      "file": "residual-view-ink-moss.bin",
+      "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/56a3b9e17347f269d6b026d2bfa6b97d268dd075/residual-view-ink-moss.bin",
+      "size": 18907148,
+      "sha256": "6328fafb84765228e3d3167f65a2100d948ad8eed318742f78ccada46dd43b7a",
+      "core": 18907148,
+      "source": ""
+    },
+    {
+      "key": "residual-view-glm-moss",
+      "file": "residual-view-glm-moss.bin",
+      "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/56a3b9e17347f269d6b026d2bfa6b97d268dd075/residual-view-glm-moss.bin",
+      "size": 33587212,
+      "sha256": "b3d14201359ed513ed781357561763cccbd340cb1555209a2276d9f99304e009",
+      "core": 33587212,
+      "source": ""
+    },
+    {
+      "key": "residual-view-dsf-moss",
+      "file": "residual-view-dsf-moss.bin",
+      "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/56a3b9e17347f269d6b026d2bfa6b97d268dd075/residual-view-dsf-moss.bin",
+      "size": 41975820,
+      "sha256": "824dc058cae6bfd9d83793e386cfdfe44d137f46ebe0809c7eab6c15327ff539",
+      "core": 41975820,
+      "source": ""
+    },
+    {
+      "key": "residual-view-glimmer-moss",
+      "file": "residual-view-glimmer-moss.bin",
+      "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/56a3b9e17347f269d6b026d2bfa6b97d268dd075/residual-view-glimmer-moss.bin",
+      "size": 54558732,
+      "sha256": "d28c61f8d3fc01b5d00b9669ddf15c3c2337d07dfc2d6f3b953e9740aac738f0",
+      "core": 54558732,
       "source": ""
     }
   ]

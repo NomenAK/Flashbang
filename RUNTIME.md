@@ -537,16 +537,18 @@ time a step on an RTX 3090 and three (ranks 32, 32 and 64) 32%; a 1024 x 1024 pi
 s instead of 4.8.
 
 **Residual view** (`dream`, off by default; `rt/dream.h`, `rt/mind.h`), an experiment: pictures of the language model's
-internal state while it replies, not of its words. It needs the 9B, the 27B, the 35B, Flash Next, Mistral 5 Nano or Muse
-Glimmer and a
-projection for the pair, `residual-view-<model>-<image model>.bin` beside the image package (a download of the app's,
-section 9); `dream_map` names another. The 9B with MOSS-Image needs none (below). Its input: of the 35B and Flash Next
+internal state while it replies, not of its words. It needs a projection for the pair of language and image model,
+`residual-view-<model>-<image model>.bin` beside the image package (a download of the app's, section 9); `dream_map`
+names another. The 9B with MOSS-Image needs none (below). Its input: of the 35B and Flash Next
 the inputs of five layers that their DFlash2 drafter reads (the taps, 2.1: 10240 and 12800 floats a token; `dflash` 1,
 or auto: Flash Next's always, the 35B's when `dream` is on as the engine starts, so turning it on later takes a
 restart), of the 9B, the 27B and Muse Glimmer their last layer's rows before its norm (4096, 5120 and 6656; `hmind` in
 `rt/dense.h`; Glimmer's messages' headers, `<|start|>` .. `<|message|>`, left out of a picture), of
 Mistral 5 Nano its head's read before the norm, its three streams summed by their sigmoid gates (3072; `mix` in
-`rt/m5n.h`; its chat template's tokens, left out of a picture, are its first 1000 ids). For FLUX 3 a small causal
+`rt/m5n.h`; its chat template's tokens, left out of a picture, are its first 1000 ids), and so of GLM the mean of the
+residual's four copies (4096; `mix` in `rt/glm.h`), of DeepSeek their sum weighted by P (5120; `mix` in `rt/dsf.h`; a
+prompt's chunks that skip the last layers leave none) and of Inkling the depth mix of its blocks (2304; `mind` in
+`rt/ink.h`), all three by `qfn::mind_rows`. For FLUX 3 a small causal
 transformer on the image model's GPU turns those of the last 72 tokens into rows of FLUX 3's projected prompt (3072
 floats each), and FLUX runs on them in place of a prompt's. `dream_map` is that network, a file fitted for one language
 model and one image model: "DRM2", eight int32 (the taps' width K, the rows' D, the text's places N, the rows of the
@@ -569,8 +571,13 @@ of the variance, and the passage's own rows are the nearest of 4000 for 93%, 93%
 Mistral 5 Nano's (162 MB), on its states as it reads the same texts in its own chat template, a FLUX
 token's row that of its token that reads the FLUX token's last byte, 60% and 85% (a matrix: 41% and 68%, the 9B's 56%
 and 90%; normalizing its rows changes neither). Muse Glimmer's (173 MB), fitted so on its Q4_K's states, 68% and 93% (a
-matrix: 53% and 85%). Six held-out passages come out much the same with each of the four, and
-as FLUX's own picture of their words for five (`misc/residual-view-flux-maps.png`).
+matrix: 53% and 85%), Inkling's (160 MB), on its Q4's, 62% and 88%. GLM's (165 MB) and DeepSeek's (168 MB), on their
+Q2's, are fitted on a random sample, 260 of the 1,314 texts (3,029 passages), and held out on 24 others (269): 54% and
+51%, the passage's own rows the nearest of 1345 for 86% and 80%. In both the rows of a text's first token and of a few
+others (0.6% of DeepSeek's tokens of text) are up to 250 and 1,400 times as large as the rest: the means and deviations
+that scale the network's input leave out rows over 8 times the median one (with them 49% and 37%). Six held-out passages
+come out much the same with the 9B's, 27B's, 35B's and Flash Next's, and as FLUX's own picture of their words for five
+(`misc/residual-view-flux-maps.png`).
 
 Prose as a prompt paints a page of words, and so do these rows; `letters` is the mean row of 80 prompts for pages,
 slides and signs about a scene less that of 80 for pictures of the same scenes. Of the 154 moments 39% had lettering
@@ -623,10 +630,11 @@ row is `mean + dream_gain (W x + bias - mean)`. Each is ridge regression from th
 tokens, then each of the D outputs scaled to the spread of the 9B's (ridge shrinks it; a little less lettering). The
 27B's (42 MB) and Flash Next's (105 MB) are fitted on 1.29 million tokens of 1,297 texts the models read, held out 70
 others: the cosine after the norm is 0.82 and 0.76 (medians 0.84 and 0.80; the mean row's 0.34). The 35B's (84 MB), of
-193,000 tokens of 240 passages of replies, 0.68 on 30 others. Mistral 5 Nano's (25 MB, not in the catalog), of the same
+193,000 tokens of 240 passages of replies, 0.68 on 30 others. Mistral 5 Nano's (25 MB), of the same
 texts in its own chat template, each 9B row paired with its row that has read the same bytes, 0.65 (median 0.69); Muse
-Glimmer's (55 MB) so, 0.74 (median 0.78). Of
-pictures of six held-out passages, the 27B's come out as the 9B's own for five, Flash Next's for all six
+Glimmer's (55 MB) so, 0.74 (median 0.78), and Inkling's (19 MB) 0.69 (0.74). GLM's (34 MB) and DeepSeek's (42 MB), of
+the sample of 260 texts above, 0.72 (0.74) and 0.70 (0.73), DeepSeek's fitted without its oversized rows. Of pictures
+of six held-out passages, the 27B's come out as the 9B's own for five, Flash Next's for all six
 (`misc/residual-view-moss-maps.png`).
 
 The package is as the others (2.6): `manifest.txt` the transformer, `encoder.manifest.txt`, `vae.manifest.txt`, the
@@ -1385,7 +1393,7 @@ tokens.
   colors by how many missed, red to bluish white, on a log scale; a gain under it, from max (one miss shows) down to
   1/256 of the misses a color stands for, and Clear; hidden with the upload policies, whose misses send no marks), KV
   page table (the first 1024 pages, widened while higher ones are in use or kept), Residual view (2.8; `ui/dream.js`,
-  with the 35B only: with a projection loaded the newest picture beside its settings, or across the card above them in
+  with a projection loaded the newest picture beside its settings, or across the card above them in
   two columns (the corner button), and Clear; without one the status panel says what is missing and downloads the
   projection; rolled up until it is opened; a click on the picture opens it over the page, where it stays while newer
   ones come and the arrows lead through the last 100, each with the words it was painted at); these roll up to their

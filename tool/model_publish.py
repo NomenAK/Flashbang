@@ -60,15 +60,18 @@ The `residual-view-<model>-flux3k.bin` files are for an experiment in Flashbang:
 state of a language model while it replies, instead of from a prompt. Each holds a small network (bf16) that turns that
 state into rows of this model's projected prompt, fitted to what this model's text encoder says of the same words: Qwen4
 35B A3B's (184 MB, 91 million weights), which the app offers under Residual view from version 0.13.0 on, and Qwen3.5
-9B's (165 MB), Qwen3.8 27B's (168 MB) and Qwen3.8 Flash Next's (192 MB), from 0.14.2 on, and Mistral 5 Nano's (162 MB),
-from 0.15.0 on. The license below covers them too.""",
+9B's (165 MB), Qwen3.8 27B's (168 MB) and Qwen3.8 Flash Next's (192 MB), from 0.14.2 on, Mistral 5 Nano's (162 MB),
+from 0.15.0 on, and Inkling 2 Mini's (160 MB), GLM 5.3 Flash's (165 MB), DeepSeek V4.1 Flash's (168 MB) and Muse Glimmer
+1.5's (173 MB), from 0.16.2 on. The license below covers them too.""",
                "The license (LICENSE here) allows non-commercial use, and commercial use only to those it calls Qualifying Users.",
                "a version after 0.12.0"),
     "moss": ("license: apache-2.0", """
 Its text encoder is Qwen3.5 9B, so beside Flashbang's Qwen3.5 9B the app's Residual view (an experiment) paints that
-model's internal state while it replies as it is, in place of a prompt's: no projection. For three other models a
+model's internal state while it replies as it is, in place of a prompt's: no projection. For the other models a
 `residual-view-<model>-moss.bin` here holds a linear map (bf16) of their state onto the 9B's, fitted on the same words:
-Qwen3.8 27B's (42 MB), Qwen3.8 Flash Next's (105 MB) and Qwen4 35B A3B's (84 MB), offered from version 0.14.2 on.""",
+Qwen3.8 27B's (42 MB), Qwen3.8 Flash Next's (105 MB) and Qwen4 35B A3B's (84 MB), offered from version 0.14.2 on, and
+Mistral 5 Nano's (25 MB), Inkling 2 Mini's (19 MB), GLM 5.3 Flash's (34 MB), DeepSeek V4.1 Flash's (42 MB) and Muse
+Glimmer 1.5's (55 MB), from 0.16.2 on.""",
              "", "a version after 0.14.1"),
 }
 

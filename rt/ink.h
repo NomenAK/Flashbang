@@ -176,6 +176,7 @@ struct Model {
     // ---- pinned host staging
     float* hX;   // the embedding rows, or the previous stage's carry
     float* hlogits = nullptr;
+    float* hmind = nullptr;   // rows for Residual view (last stage)
     Meta* hm;
 
     int graph_max = 16;
@@ -357,7 +358,7 @@ struct Model {
 
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
-        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) : 0;
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) + (g_mind.wanted() ? Mind::STEP * (size_t)D : 0) : 0;
         const size_t spark = last ? T2 * (SFT - 1) * D + LMAX * D + 2 * SBS * INK_NDM : 0;   // (DSpark's, if it runs)
         return (T2 * CARRY * D + head + spark) * 4 + 2 * sizeof(Meta) + (4u << 20);
     }
@@ -515,6 +516,8 @@ struct Model {
             hcval = hp(LMAX * CCAP, "staging: sampling candidates");
             hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
             hccnt = (int*)hp(LMAX, "staging: sampling candidates");
+            if (g_mind.wanted())
+                hmind = hp(Mind::STEP * (size_t)D, "staging: Residual view");
         }
         hm = (Meta*)hp(sizeof(Meta) / 4, "staging: hm");
         if (spark()) {
@@ -798,6 +801,14 @@ struct Model {
                 fclose(f);
             }
         }
+    }
+
+    // rows a .. a + n - 1 as the head reads them before its norm, their depth mix, to hmind by way of mh (Residual view)
+    void mind(int a, int n, cudaStream_t st) {
+        static_assert(Mind::STEP <= LMAX);
+        const size_t S = (size_t)(TMAX + 2) * D, o = (size_t)a * D;
+        ink_mix(blk + o, NBLK, S, cur + o, fp(out_res_q), 1, mh, (size_t)LMAX * D, InkNorm{}, n, st);
+        CK(cudaMemcpyAsync(hmind, mh, (size_t)n * D * 4, cudaMemcpyDeviceToHost, st));
     }
 
     void head(int nlog, cudaStream_t st) {
@@ -1294,6 +1305,9 @@ struct Pipe {
         // the head, its logits (or each row's candidates) to the CPU, then sampling; DSpark's context of the step's rows
         // beside them (every step: a sequence never loses drafting)
         Model* h = &last();
+        if (h->hmind)
+            prev = qfn::mind_rows(s, h, stages[0]->cpu, sg, tok, T, D, prev, [h](int a, int n, cudaStream_t q) { h->mind(a, n, q); },
+                [h](float* x, int n) { memcpy(x, h->hmind, (size_t)n * D * 4); });
         Job* vis = prev;
         Job* sj = nullptr;
         auto seed = [&] {

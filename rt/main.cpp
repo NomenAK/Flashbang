@@ -1468,12 +1468,19 @@ int main(int argc, char** argv) {
         printf("DFlash2: %s\n", has_df ? dp.c_str() : got ? "not a drafter for this model, MTP instead" : ("no manifest at " + dp + ", MTP instead").c_str());
     }
     if (dreamer) {
-        // a dense model's last layer, else the taps; M5N's head's read before its norm (rt/m5n.h mix)
-        g_mind.ready = A::m5n ? g_mind.K == A::D : A::qfn && (dense ? g_mind.K == dn::D : has_df && g_mind.K == dfl::NT * A::D);
+        // a dense model's last layer; QFN's taps; the others' head's read before its norm (mix in rt/m5n.h, rt/glm.h, rt/dsf.h;
+        // mind in rt/ink.h)
+        g_mind.ready = !A::qfn ? g_mind.K == A::D : dense ? g_mind.K == dn::D : has_df && g_mind.K == dfl::NT * A::D;
         if (A::m5n)   // its chat template's tokens are its first 1000, whatever the projection says
             g_mind.first = 1000, g_mind.special = A::NV;
+        if (A::glm)   // theirs: the first of their special tokens
+            g_mind.special = 154820;
+        if (A::dsf)
+            g_mind.first = 3, g_mind.special = 128000;
+        if (A::ink)
+            g_mind.special = 199998;
         if (dense && dn::mg)   // its messages' headers, <|start|> .. <|message|>
-            g_mind.head = 200022, g_mind.body = 200023;
+            g_mind.special = 200000, g_mind.head = 200022, g_mind.body = 200023;
         if (!g_mind.ready)
             printf("Residual view: the projection is for another model, or dflash is off: no pictures\n");
     }

@@ -159,6 +159,7 @@ struct Model {
     float* hxf;   // the CPU experts' input rows
     float* hyr;   // their sum (mapped: the combine reads it)
     float* hlogits = nullptr;
+    float* hmind = nullptr;   // rows of the residual, then their P, for Residual view (last stage)
     float* hwts;
     int *hids, *hpos;
     Meta* hm;
@@ -409,7 +410,8 @@ struct Model {
 
     static size_t pinned_bytes(bool last) {
         const size_t T2 = TMAX + 2;
-        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) + LMAX + LMAX / SBS * (SBS + 1) + D + 3 * A2 * SNB + sizeof(Meta) / 4 : 0;
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) + LMAX + LMAX / SBS * (SBS + 1) + D + 3 * A2 * SNB + sizeof(Meta) / 4 +
+                                  (g_mind.wanted() ? Mind::STEP * (size_t)(DR + NB) : 0) : 0;
         const size_t copy = T2 * (AD + ID) + (T2 * (CTX / CBS) + 3) / 4;   // (a stage with a copy of earlier latents)
         return (T2 * (DR + NB + D * 2 + NG * NGH * ED + 3 * TOPK * NL) + head + copy) * 4 + sizeof(Meta) + (4u << 20);
     }
@@ -565,6 +567,8 @@ struct Model {
             hcval = hp(LMAX * CCAP, "staging: sampling candidates");
             hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
             hccnt = (int*)hp(LMAX, "staging: sampling candidates");
+            if (g_mind.wanted())
+                hmind = hp(Mind::STEP * (size_t)(DR + NB), "staging: Residual view");
         }
         if (sh) {
             hsm = (Meta*)hp(sizeof(Meta) / 4, "staging: DSpark");
@@ -942,6 +946,13 @@ struct Model {
         gemm(lw.ekv, e[eng[l]], ekvb, T, st);
         op_edit(ekvb + NB * D, (NB + 1) * D, lw.eng_edit, T, D, st);
         dsf_engram(R, ekvb, (const float*)lw.egate.p, eps, T, md, st);
+    }
+
+    // n rows of the residual r as the head reads them before its norm, sum_c p_c R_c, into x (Residual view)
+    static void mix(const float* r, const float* p, float* x, int n) {
+        for (int t = 0; t < n; t++, r += DR, p += NB, x += D)
+            for (int i = 0; i < D; i++)
+                x[i] = p[0] * r[i] + p[1] * r[D + i] + p[2] * r[2 * D + i] + p[3] * r[3 * D + i];
     }
 
     void head(int nlog, cudaStream_t st) {
@@ -1782,6 +1793,14 @@ struct Pipe {
             edge(prev, dj);
             prev = dj;
         }
+
+        if (h->hmind && !skip)
+            prev = qfn::mind_rows(s, h, stages[0]->cpu, sg, tok, T, D, prev,
+                [h](int a, int n, cudaStream_t q) {
+                    CK(cudaMemcpyAsync(h->hmind, h->R + (size_t)a * DR, (size_t)n * DR * 4, cudaMemcpyDeviceToHost, q));
+                    CK(cudaMemcpyAsync(h->hmind + Mind::STEP * (size_t)DR, h->P + (size_t)a * NB, (size_t)n * NB * 4, cudaMemcpyDeviceToHost, q));
+                },
+                [h](float* x, int n) { Model::mix(h->hmind, h->hmind + Mind::STEP * (size_t)DR, x, n); });
 
         // the head, its logits (or each row's candidates) to the CPU, then sampling
         bool cand = qfn::sample_cands && nsample > 0;

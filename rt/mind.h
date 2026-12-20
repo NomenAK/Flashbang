@@ -1,8 +1,10 @@
 #pragma once
 // What a picture that follows a reply is painted from (rt/dream.h): the DFlash2 drafter's taps of the followed sequence's
-// last rows (a dense model's last layer's rows before its norm, Mistral 5 Nano's head's read before its norm). Its steps
-// leave them here (rt/qfn.h, rt/dense.h, rt/m5n.h), the image model's GPU projects them.
+// last rows (a dense model's last layer's rows before its norm; Mistral 5 Nano's, GLM's, DeepSeek's and Inkling's head's read
+// before its norm). Its steps leave them here (rt/qfn.h, rt/dense.h, rt/m5n.h, rt/glm.h, rt/dsf.h, rt/ink.h), the image
+// model's GPU projects them.
 #include "../src/std.h"
+#include <cstdlib>
 #include <cstring>
 
 struct Mind {
@@ -15,6 +17,13 @@ struct Mind {
     int head = -1, body = -1;   // nor a message's header, head .. body (Muse Glimmer's <|start|>assistant to=user<|message|>)
     bool ready = false;         // the language model has such taps (set before its stages are laid out)
     atomic<uint32_t> id{ 0 };   // the followed sequence (0: none)
+
+    // FB_MIND_DUMP=<file>: every row of every step appended, int32 position, token and slot, then K f32 (fitting the maps)
+    static const char* dump() {
+        static const char* path = getenv("FB_MIND_DUMP");
+        return path;
+    }
+    bool wanted() const { return ready || dump(); }
 
     // the conductor: the sequence to follow, its tokens run so far
     void watch(uint32_t seq, int n) {
