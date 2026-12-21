@@ -1616,7 +1616,9 @@ int main(int argc, char** argv) {
     qfn::copy_depth = A::m5n                                     ? std::clamp(cfg.i("copy_drafts"), 0, 3)
                       : A::qfn && !dense && (has_mtp || has_df) ? std::clamp(cfg.i("copy_drafts"), 0, qfn::CMAX)
                                                                  : 0;
-    const bool copy_only = qfn::copy_depth && !has_mtp && !has_df;   // no drafter beside them
+    // no drafter beside them: Seq::mtp_ok (its MTP rows are complete) does not matter, and the auto mtp_chain_streams stays 1,
+    // as with one MTP draft (a second chain slot's buffers cost resident experts, copies pay only at light load)
+    const bool copy_only = qfn::copy_depth && !has_mtp && !has_df;
     if (copy_only)
         printf("copied drafts: up to %d a step, from the sequence's own context where they bring more tokens a second than none\n",
                qfn::copy_depth);
@@ -3299,7 +3301,7 @@ int main(int argc, char** argv) {
             int nv = q->stand.empty() ? 1 + nmore : verify.count(q) ? verify[q] : 0;
             if (A::qfn || A::glm || A::m5n)   // (DFlash2's: no more than its state buffers hold)
                 nv = std::min(nv, 1 + nmore);
-            const bool draft = sample && q->draft >= 0 && nv > 0 && q->mtp_ok && q->slot < n2 && (int)act.size() <= mtp_streams() &&
+            const bool draft = sample && q->draft >= 0 && nv > 0 && (q->mtp_ok || copy_only) && q->slot < n2 && (int)act.size() <= mtp_streams() &&
                                q->toks.size() + 3 <= (size_t)qfn::CTX && q->toks.size() + 2 <= room;
             if (draft) {
                 vector<int> tk{ q->next, q->draft };
@@ -3377,7 +3379,7 @@ int main(int argc, char** argv) {
             ndec += g.sample && !g.prompt;
         const bool mtp = (has_mtp || has_df) && pump.active <= mtp_streams() && spark_pays(ndec);
         for (auto& g : *segs)
-            if ((A::qfn || A::glm || A::m5n) && !copy_only && (has_df ? g.sq->slot >= n2 : !mtp))
+            if ((A::qfn || A::glm || A::m5n) && (has_df ? g.sq->slot >= n2 : !mtp))
                 g.sq->mtp_ok = false;
 
         Step* s = fl[w].s = dense ? dpipes[w].plan(segs, next_id++, mtp, after, sig) : pipes[w].plan(segs, next_id++, mtp, after, sig);
