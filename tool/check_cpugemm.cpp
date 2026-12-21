@@ -4,14 +4,53 @@
 #include "../rt/cpugemm.h"
 #include "../rt/glue.h"
 
-int main() {
+int main(int argc, char** argv) {
+    bool m5n_shapes = false;
+    for (int i = 1; i < argc; i++)
+        if (!strcmp(argv[i], "--m5n"))
+            m5n_shapes = true;
     for (int i = 0; i < 65536; i++)
         g_f16[i] = f16_soft((uint16_t)i);
     auto seconds_now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
     cpug::g_reg.init();
     const Glue glue = fb::detect_cpu().feats & fb::F_AVX2 ? glue_avx2() : glue_base();
+    if (m5n_shapes) {
+        cpug::g_reg.rows = true;
+        puts("shape,format,rows,isa,us,scalar_error");
+        struct Shape { const char* name; int K, N; };
+        for (Shape sh : { Shape{ "up_768x4096", 768, 4096 }, Shape{ "down_4096x768", 4096, 768 } }) {
+            for (Type wt : { T_MXFP4, T_Q2_K, T_Q3_K, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, T_IQ3_S }) {
+                const Type at = (Type)cpug::act_type(wt, sh.K);
+                for (int M : { 1, 2, 4, 8, 16, 64 }) {
+                    Problem p(M, sh.N, sh.K);
+                    const auto& W = p.weights(wt);
+                    p.acts(at);
+                    vector<float> actual((size_t)M * sh.N);
+                    vector<uint8_t> scratch;
+                    auto call = [&] {
+                        cpug::gemm(wt, W.data(), row_bytes(wt, sh.K), p.af.data(), M, sh.K, actual.data(), sh.N, scratch, glue.quant);
+                    };
+                    call();
+                    const double t0 = seconds_now();
+                    int calls = 0;
+                    do {
+                        call();
+                        calls++;
+                    } while (seconds_now() - t0 < .15);
+                    const double us = (seconds_now() - t0) / calls * 1e6;
+                    const auto* selected = cpug::g_reg.pick(wt, at, M, sh.K);
+                    const double scalar_error = verify(*selected, p, T_F32, nullptr, 0, 0);
+                    printf("%s,%s,%d,%s,%.2f,%.8g\n", sh.name, kTypes[wt].name, M, kIsaNames[selected->isa], us, scalar_error);
+                    if (scalar_error > 1e-3)
+                        return 1;
+                }
+            }
+        }
+        return 0;
+    }
+
     puts("format,rows,highest,selected,highest_us,rows_us,relative_error,scalar_error,highest_hash,rows_hash");
-    for (Type wt : { T_IQ2_S, T_IQ3_XXS, T_IQ3_S, T_IQ4_XS, T_IQ4_NL, T_Q2_0, T_MXFP4 }) {
+    for (Type wt : { T_Q2_K, T_Q3_K, T_IQ2_XXS, T_IQ2_XS, T_IQ2_S, T_IQ3_XXS, T_IQ3_S, T_IQ4_XS, T_IQ4_NL, T_Q2_0, T_MXFP4 }) {
         const bool down = wt == T_IQ4_NL || wt == T_Q2_0 || wt == T_MXFP4;
         const int K = down ? 640 : 2560, N = down ? 2560 : 640;
         const Type at = down ? T_Q8_0 : T_Q8_K;
