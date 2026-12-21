@@ -939,12 +939,12 @@ mixer L+1 ...
 - **CPU pool**: `workers` threads (0: one per physical core, pinned to its last hyperthread; -1: half; `worker_affinity
   none`: every logical CPU, unpinned). Queue 0 is shared (routing, sampling, dense glue); queue 1 + d is CPU domain
   d's experts (`cpu_domains`: NUMA node, L3 cache, or one). A worker serves its domain's queue and the shared one,
-  and steals from other domains when both are empty. Each queue has two classes: prompt work (jobs of steps with
-  prompt tokens) runs only when no other work is ready, and while some stream decodes only on the last
-  `prefill_workers` workers (0: all). Within a class, jobs marked `urgent` run ahead of non-urgent ones (FIFO within
-  each tier), so latency-critical work such as M5N's streaming reads and routing count is not queued behind CPU
-  experts. Workers take a job's items one at a time, so a decoding step's job waits for the next free worker rather
-  than for a prompt layer's hundreds of CPU experts.
+  and steals from other domains when both are empty. Each queue has three classes: prompt work (jobs of steps
+  with prompt tokens) runs only when no other work is ready, and while some stream decodes only on the last
+  `prefill_workers` workers (0: all); low work (M5N's reads ahead of need) runs after both. Within a class, jobs
+  marked `urgent` run ahead of non-urgent ones (FIFO within each tier), so latency-critical work such as M5N's
+  streaming reads and routing count is not queued behind CPU experts. Workers take a job's items one at a time, so a
+  decoding step's job waits for the next free worker rather than for a prompt layer's hundreds of CPU experts.
 - **IO lane**: `io_workers` threads (0: as many as CPU workers): weight loads, embeddings, n-gram rows, expert
   bundle reads and upload/eviction copies. `direct_io` bypasses the OS file cache.
 - **KV snapshot thread** (`rt/kvstore.h`): device copies on its own streams, disk IO.
@@ -1176,6 +1176,12 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
     later; without it a demoted expert is a file read away even when the cache could hold every CPU expert.
   - Up to 32 freed bundles (48 on M5N) are returned to a spare pool via a shared-pointer deleter and reused by the
     next loads of their size: fresh pages cost about as much as the read itself.
+  - On M5N prefill steps of at least 512 tokens, a transient `PreStage` buffer (up to 128 bundles, at most an eighth
+    of `expert_dram_mib`, carved out of the DRAM cache budget with no extra RAM and no writes to `BlobLru`)
+    opportunistically pre-reads upcoming MoE layers' highest-scoring non-resident, non-DRAM experts during idle IO
+    windows (dense/MQA layers and MoE tails) on class-2 low-priority IO workers (at most `io_workers / 2`, from 1 to
+    8, so active layer reads never wait). Blobs are taken on consumption and unused entries are purged as each layer
+    starts; decode (`T = 1`) does not touch it.
   - `xreads` in the stats counts the bundles read from the file (TUNING.md 2.1).
 
 ### 6.4 Sequence state

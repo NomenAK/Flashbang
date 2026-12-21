@@ -1,5 +1,6 @@
 #include "../rt/qfn.h"
 #include <cassert>
+#include <cstdlib>
 
 Glue g_glue;
 
@@ -217,6 +218,206 @@ void check_upload(int misses, int min_rows, bool resident_first, int tokens) {
     g_inbox.done.clear();
 }
 
+void check_low_priority() {
+    CpuPool pool;
+    pool.q[0].resize(1);
+    pool.q[1].resize(1);
+    for (int w = 0; w < 4; w++) {
+        pool.serve.push_back({ 0 });
+        pool.steal.push_back({});
+    }
+    assert(pool.pick(0, 2) == -1);   // unresized q[2] returns -1 safely
+    pool.q[2].resize(1);
+    pool.cap_low(2);
+    assert(pool.low_cap == 2);
+
+    CpuLane lane(0, "IO", &pool, 0, 4);
+    Step st_dec, st_pre;
+    st_pre.prefill = 512;
+
+    Job* j_low = add_job(&st_pre, &lane, K_LOAD, -1);
+    j_low->low = true;
+    Job* j_low_dec = add_job(&st_dec, &lane, K_LOAD, -1);
+    j_low_dec->low = true;
+    Job* j_pre = add_job(&st_pre, &lane, K_LOAD, 0);
+    Job* j_urg = add_job(&st_pre, &lane, K_LOAD, 0);
+    j_urg->urgent = true;
+    Job* j_dec = add_job(&st_dec, &lane, K_LOAD, 0);
+
+    lane.push(j_low);
+    assert(pool.q[0][0].empty() && pool.q[1][0].empty() && pool.q[2][0].size() == 1 && pool.q[2][0].front().j == j_low);
+    assert(pool.pick(0, 0) == -1 && pool.pick(0, 1) == -1 && pool.pick(0, 2) == 0);
+    lane.push(j_low_dec);
+    assert(pool.q[0][0].empty() && pool.q[2][0].size() == 2 && pool.q[2][0].back().j == j_low_dec);
+
+    lane.push(j_pre);
+    lane.push(j_urg);
+    lane.push(j_dec);
+    assert(pool.q[0][0].size() == 1 && pool.q[0][0].front().j == j_dec);
+    assert(pool.q[1][0].size() == 2 && pool.q[1][0].front().j == j_urg && pool.q[1][0].back().j == j_pre);
+    assert(pool.pick(0, 0) == 0 && pool.pick(0, 1) == 0 && pool.pick(0, 2) == 0);
+
+    for (int w = 0; w < 4; w++)
+        assert((w >= (int)pool.serve.size() - pool.low_cap) == (w >= 2));
+
+    pool.cap_low(0);
+    assert(pool.low_cap == INT_MAX);
+}
+
+void stop_pool(CpuPool& pool) {
+    {
+        lock_guard l(pool.mu);
+        pool.quit = true;
+    }
+    pool.cv.notify_all();
+    for (auto& t : pool.th)
+        if (t.joinable())
+            t.join();
+    pool.th.clear();
+}
+
+template <class Pred> void wait_ok(condition_variable& cv, unique_lock<mutex>& lk, Pred pred, const char* what) {
+    if (!cv.wait_for(lk, std::chrono::seconds(10), pred)) {
+        fprintf(stderr, "check_expert_schedule: timed out waiting for %s\n", what);
+        std::abort();
+    }
+}
+
+void check_low_priority_live() {
+    // 1. Live 4-worker pool with cap_low(2): class-0 and class-1 jobs complete even while all 2 class-2 workers block
+    {
+        Step st_low, st_dec, st_pre;
+        st_low.prefill = 512;
+        st_pre.prefill = 512;
+        CpuLane io(0, "IO", 4);
+        io.pool->cap_low(2);
+
+        mutex gmu;
+        condition_variable gcv;
+        int in_low = 0, cur_low = 0, max_low = 0, done_low = 0, done_dec = 0, done_pre = 0;
+        bool release_low = false;
+
+        Job* j_low = add_job(&st_low, &io, K_LOAD, -1);
+        j_low->low = true;
+        j_low->items = 4;
+        j_low->cpu = [&](Job&, int) {
+            unique_lock lk(gmu);
+            if (++cur_low > max_low)
+                max_low = cur_low;
+            in_low++;
+            gcv.notify_all();
+            wait_ok(gcv, lk, [&] { return release_low; }, "release_low");
+            cur_low--;
+            done_low++;
+            gcv.notify_all();
+        };
+
+        Job* j_dec = add_job(&st_dec, &io, K_LOAD, 0);
+        j_dec->items = 2;
+        j_dec->cpu = [&](Job&, int) {
+            lock_guard lk(gmu);
+            done_dec++;
+            gcv.notify_all();
+        };
+
+        Job* j_pre = add_job(&st_pre, &io, K_LOAD, 0);
+        j_pre->items = 2;
+        j_pre->cpu = [&](Job&, int) {
+            lock_guard lk(gmu);
+            done_pre++;
+            gcv.notify_all();
+        };
+
+        st_low.left = 1;
+        io.push(j_low);
+        {
+            unique_lock lk(gmu);
+            wait_ok(gcv, lk, [&] { return in_low == 2; }, "in_low == 2");
+        }
+
+        // both class-2 workers are blocked in j_low; classes 0 and 1 must still finish immediately on workers 0..1
+        st_dec.left = 1;
+        st_pre.left = 1;
+        io.push(j_dec);
+        io.push(j_pre);
+        {
+            unique_lock lk(gmu);
+            wait_ok(gcv, lk, [&] { return done_dec == 2 && done_pre == 2; }, "class 0/1 completion");
+            assert(max_low == 2 && in_low == 2);
+            release_low = true;
+        }
+        gcv.notify_all();
+        {
+            unique_lock lk(g_inbox.mu);
+            wait_ok(g_inbox.cv, lk, [&] { return g_inbox.done.size() == 3; }, "3 completed steps");
+            g_inbox.done.clear();
+        }
+        stop_pool(*io.pool);
+        assert(max_low == 2 && done_low == 4 && done_dec == 2 && done_pre == 2);
+        assert(st_low.left == 0 && st_dec.left == 0 && st_pre.left == 0);
+    }
+
+    // 2. Live 1-worker pool serving all 3 classes: strict dispatch order class 0 > class 1 urgent > class 1 > class 2
+    {
+        Step st_blk, st_c2, st_c1, st_c1u, st_c0;
+        st_c2.prefill = 512;
+        st_c1.prefill = 512;
+        st_c1u.prefill = 512;
+        CpuLane io1(1, "IO1", 1);
+        io1.pool->cap_low(1);
+
+        mutex bmu;
+        condition_variable bcv;
+        bool entered = false, go = false;
+        vector<int> order;
+
+        Job* j_blk = add_job(&st_blk, &io1, K_LOAD, 0);
+        j_blk->cpu = [&](Job&, int) {
+            unique_lock lk(bmu);
+            entered = true;
+            bcv.notify_all();
+            wait_ok(bcv, lk, [&] { return go; }, "go");
+        };
+
+        auto make_rec = [&](Step& st, int tag, bool urgent, bool low) {
+            Job* j = add_job(&st, &io1, K_LOAD, 0);
+            j->urgent = urgent;
+            j->low = low;
+            j->cpu = [&, tag](Job&, int) {
+                lock_guard lk(bmu);
+                order.push_back(tag);
+            };
+            st.left = 1;
+            return j;
+        };
+
+        st_blk.left = 1;
+        io1.push(j_blk);
+        {
+            unique_lock lk(bmu);
+            wait_ok(bcv, lk, [&] { return entered; }, "blocker entry");
+        }
+
+        // queue in reverse priority while worker 0 is held inside j_blk
+        io1.push(make_rec(st_c2, 2, false, true));
+        io1.push(make_rec(st_c1, 1, false, false));
+        io1.push(make_rec(st_c1u, 10, true, false));
+        io1.push(make_rec(st_c0, 0, false, false));
+        {
+            lock_guard lk(bmu);
+            go = true;
+        }
+        bcv.notify_all();
+        {
+            unique_lock lk(g_inbox.mu);
+            wait_ok(g_inbox.cv, lk, [&] { return g_inbox.done.size() == 5; }, "5 completed steps");
+            g_inbox.done.clear();
+        }
+        stop_pool(*io1.pool);
+        assert((order == vector<int>{ 0, 10, 1, 2 }));
+    }
+}
+
 int main() {
     g_glue = glue_base();
     for (int chunks : { 1, 2, 5, 10 })
@@ -227,5 +428,7 @@ int main() {
             for (bool resident_first : { false, true })
                 for (int tokens : { 2, 4, 8 })
                     check_upload(misses, min_rows, resident_first, tokens);
-    puts("Expert scheduling: independent CPU phases, CPU/GPU overlap and safe slot reuse passed.");
+    check_low_priority();
+    check_low_priority_live();
+    puts("Expert scheduling: independent CPU phases, CPU/GPU overlap, safe slot reuse and class-2 low priority passed.");
 }

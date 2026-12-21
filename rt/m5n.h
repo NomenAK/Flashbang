@@ -1777,8 +1777,21 @@ struct Pipe {
 
     Model& last() { return *stages.back(); }
 
+    // per-step state for opportunistic multi-layer NVMe prefetch into XCache::pre (class-2 IO, 0 writes to BlobLru)
+    struct PreRun {
+        atomic<int> cur_layer{ -1 };   // latest MoE layer started (never start new prefetch <= cur_layer)
+        atomic<bool> owned{ false };   // true when this step acquired xc->pre_active
+        atomic<bool> stop{ false };    // set once last_moe starts or no candidates remain
+        int last_moe = -1;
+        mutex mu;                      // guards cursor (next_l, next_i)
+        int next_l = 0;
+        size_t next_i = 0;
+        vector<int> cands[NL];         // per MoE layer: non-GPU, non-DRAM candidate experts sorted by drec desc
+    };
+
     // the CPU experts of block l, as glm::Pipe::cpu_experts (their output rows in the latent)
-    Job* cpu_experts(Step* s, Model* m, const shared_ptr<Model::Moe>& mo, int l, int T, Job* ready, function<void()> route) {
+    Job* cpu_experts(Step* s, Model* m, const shared_ptr<Model::Moe>& mo, int l, int T, Job* ready, function<void()> route,
+                     const shared_ptr<PreRun>& pr = {}) {
         XCache* xc = m->xc;
         Job* sum = add_job(s, m->cpu, K_COMBINE, l);
         sum->prep = [mo](Job& j) {
@@ -1847,11 +1860,14 @@ struct Pipe {
 
                 if (xc->full)
                     xc->full_hits += mo->u0[d + 1] - mo->u0[d];
+                const bool use_pre = pr && pr->owned.load(std::memory_order_acquire);
                 for (int ui = mo->u0[d]; ui < mo->u0[d + 1]; ui++) {
                     if (!xc->full) {
                         auto& cache = *xc->dram[d];
-                        mo->w[ui] = cache.find((uint64_t)l * NE + mo->used[ui]);
-                        if (!mo->w[ui]) {
+                        const uint64_t key = (uint64_t)l * NE + mo->used[ui];
+                        if ((mo->w[ui] = cache.find(key))) {
+                            cache.hits++;
+                        } else if (!use_pre || !(mo->w[ui] = xc->pre.take(key))) {
                             Job* g = mo->after[ui] = add_job(s, xc->lane[d], K_EXPERTS, l);
                             g->items = mo->C;
                             g->wait = 1;
@@ -1861,8 +1877,6 @@ struct Pipe {
                             mo->reads[d].push_back(ui);
                             continue;
                         }
-
-                        cache.hits++;
                     }
 
                     mo->hits[d].push_back(ui);
@@ -1898,7 +1912,8 @@ struct Pipe {
     // flight at once. The h2d stream uploads them once the part's previous batch has run, the compute stream plans the
     // batch and runs it after the resident experts (xj) and the previous batch, adding to yg; the combine waits for the
     // last. Called by count while it runs: count and xj have not completed, so edges from them hold
-    void stream_experts(Step* s, Model* m, int l, int T, const shared_ptr<Model::Stream>& xr, Job* count, Job* xj, Job* cb) {
+    void stream_experts(Step* s, Model* m, int l, int T, const shared_ptr<Model::Stream>& xr, Job* count, Job* xj, Job* cb,
+                        const shared_ptr<PreRun>& pr = {}) {
         static constexpr int H = Model::XRH, B = Model::XRB;
         XCache* xc = m->xc;
         const size_t before = s->jobs.size(), sb = Model::xr_bytes;
@@ -2022,11 +2037,15 @@ struct Pipe {
                 pref->prep = [=](Job& j) {
                     fills->pre.resize(nb);
                     fills->miss.clear();
+                    const bool use_pre = pr && pr->owned.load(std::memory_order_acquire);
                     for (int i = 0; i < nb; i++) {
                         const int e = xr->e[first + i];
+                        const uint64_t key = (uint64_t)l * NE + e;
                         auto& cache = *xc->dram[xc->dom(e)];
-                        if (auto w = cache.find((uint64_t)l * NE + e)) {
+                        if (auto w = cache.find(key)) {
                             cache.hits++;
+                            fills->pre[i] = std::move(w);
+                        } else if (use_pre && (w = xc->pre.take(key))) {
                             fills->pre[i] = std::move(w);
                         } else
                             fills->miss.push_back(i);
@@ -2053,7 +2072,7 @@ struct Pipe {
                 };
                 rd->cpu = [=](Job&, int k) {
                     auto& w = fills->pre[k];
-                    memcpy(hs + (size_t)k * sb, w->data(), w->size());
+                    memcpy(hs + (size_t)k * sb, w->data(), xc->L[l].payload());
                     w.reset();
                 };
                 edge(pref, rd);
@@ -2062,6 +2081,7 @@ struct Pipe {
                     std::fill(hmap, hmap + NE, -1);
                     fills->hit.clear();
                     fills->miss.clear();
+                    const bool use_pre = pr && pr->owned.load(std::memory_order_acquire);
                     for (int i = 0; i < nb; i++) {
                         const int e = xr->e[first + i];
                         hmap[e] = i;
@@ -2070,9 +2090,12 @@ struct Pipe {
                             continue;
                         }
 
+                        const uint64_t key = (uint64_t)l * NE + e;
                         auto& cache = *xc->dram[xc->dom(e)];
-                        if (auto w = cache.find((uint64_t)l * NE + e)) {
+                        if (auto w = cache.find(key)) {
                             cache.hits++;
+                            fills->hit.push_back({ i, std::move(w) });
+                        } else if (use_pre && (w = xc->pre.take(key))) {
                             fills->hit.push_back({ i, std::move(w) });
                         } else
                             fills->miss.push_back(i);
@@ -2087,7 +2110,7 @@ struct Pipe {
                         auto& [i, w] = fills->hit[k];
                         uint8_t* dst = hs + (size_t)i * sb;
                         if (w)
-                            memcpy(dst, w->data(), w->size());
+                            memcpy(dst, w->data(), y.payload());
                         else
                             memcpy(dst, xc->preloaded(l, xr->e[first + i]), y.payload());
                         w.reset();
@@ -2097,7 +2120,7 @@ struct Pipe {
                     // a miss through the DRAM cache (it stays there for the next steps and the promotions), each its own item
                     const int i = fills->miss[k - (int)fills->hit.size()];
                     auto w = xc->bundle(l, xr->e[first + i], true, true);
-                    memcpy(hs + (size_t)i * sb, w->data(), w->size());
+                    memcpy(hs + (size_t)i * sb, w->data(), y.payload());
                 };
 
                 edge(count, rd);
@@ -2334,8 +2357,129 @@ struct Pipe {
                 edge(prev_cpu, end);
             prev = end;
         }
+        // Opportunistic multi-layer NVMe prefetch into XCache::pre during idle IO windows (prefill >= 512 tokens only;
+        // completely inactive on decode T = 1 and when pre.cap == 0; class-2 IO never delays active layer reads)
+        XCache* pxc = stages[0]->xc;
+        const size_t pre_cap = pxc->pre.cap.load(std::memory_order_acquire);
+        int last_moe = -1;
+        if (!coal && pre_cap > 0 && !pxc->full && !pxc->upload && s->prefill >= 512)
+            for (int l = 0; l < NL; l++)
+                if (is_moe(l) && at(l).xc->L[l].bytes && (int)at(l).xc->L[l].ex.size() < NE)
+                    last_moe = l;
+
+        shared_ptr<PreRun> pr;
+        Job* pre_plan = nullptr;
+        vector<Job*> pre_jobs;
+        auto run_pre_item = [pxc](const shared_ptr<PreRun>& run) {
+            return [pxc, run](Job&, int) {
+                if (run->stop.load(std::memory_order_acquire))
+                    return;
+                const size_t n = pxc->pre.bytes.load(std::memory_order_acquire);
+                uint64_t g = 0;
+                auto b = pxc->pre.acquire(n, &g);
+                if (!b)
+                    return;
+                int l = -1, e = -1;
+                {
+                    lock_guard lk(run->mu);
+                    const int cl = run->cur_layer.load(std::memory_order_acquire);
+                    if (run->next_l <= cl) {
+                        run->next_l = cl + 1;
+                        run->next_i = 0;
+                    }
+                    while (run->next_l <= run->last_moe && run->next_i >= run->cands[run->next_l].size()) {
+                        run->next_l++;
+                        run->next_i = 0;
+                    }
+                    if (run->next_l > run->last_moe) {
+                        run->stop.store(true, std::memory_order_release);
+                        return;
+                    }
+                    l = run->next_l;
+                    e = run->cands[l][run->next_i++];
+                }
+                if (b->size() < pxc->L[l].payload() || l <= run->cur_layer.load(std::memory_order_acquire))
+                    return;
+                pxc->reading++;
+                XCache::read_bundle(pxc->L[l], e, b->data());
+                if (--pxc->reading == 0)
+                    pxc->reading.notify_all();
+                pxc->dram[pxc->dom(e)]->misses++;
+                if (l >= run->cur_layer.load(std::memory_order_acquire))
+                    pxc->pre.put((uint64_t)l * NE + e, std::move(b), g);
+            };
+        };
+        auto emit_pre = [&](Job* trigger, int min_items) {
+            Job* pf = add_job(s, pxc->io, K_LOAD, -1);
+            pf->low = true;
+            pf->prep = [pxc, pr, min_items](Job& j) {
+                const int cap = (int)pxc->pre.cap.load(std::memory_order_acquire);
+                if (cap <= 0 || pr->stop.load(std::memory_order_acquire)) {
+                    j.items = 0;
+                    return;
+                }
+                const int f = pxc->pre.free_count();
+                j.items = std::clamp(std::max(f, min_items), 0, cap);
+            };
+            pf->cpu = run_pre_item(pr);
+            edge(pre_plan, pf);
+            if (trigger && trigger != pre_plan)
+                edge(trigger, pf);
+            pre_jobs.push_back(pf);
+        };
+        if (last_moe >= 0) {
+            pr = make_shared<PreRun>();
+            pr->last_moe = last_moe;
+            pre_plan = add_job(s, stages[0]->cpu, K_ROUTE, -1);
+            pre_plan->urgent = true;
+            pre_plan->cpu = [pxc, pr](Job&, int) {
+                if (pr->stop.load(std::memory_order_acquire))
+                    return;
+                if (pxc->pre_active.exchange(1, std::memory_order_acq_rel) != 0) {
+                    pr->stop.store(true, std::memory_order_release);
+                    return;
+                }
+                pxc->pre.clear();
+                vector<uint8_t> in_dram((size_t)NL * NE, 0);
+                for (auto& c : pxc->dram) {
+                    lock_guard lk(c->mu);
+                    for (const auto& kv : c->at)
+                        if (kv.first < in_dram.size())
+                            in_dram[kv.first] = 1;
+                }
+                vector<pair<double, int>> sc;
+                sc.reserve(NE);
+                bool any = false;
+                for (int l = 0; l <= pr->last_moe; l++) {
+                    const auto& y = pxc->L[l];
+                    if (!is_moe(l) || !y.bytes || (int)y.ex.size() >= NE)
+                        continue;
+                    sc.clear();
+                    {
+                        lock_guard lk(pxc->rmu[l]);
+                        for (int e = 0; e < NE; e++)
+                            if (!pxc->on_gpu[l * NE + e].load(std::memory_order_relaxed) && !in_dram[(size_t)l * NE + e])
+                                sc.push_back({ pxc->dram_score(l, e), e });
+                    }
+                    std::sort(sc.begin(), sc.end(), [](auto& a, auto& b) { return a.first > b.first; });
+                    pr->cands[l].reserve(sc.size());
+                    for (const auto& kv : sc)
+                        pr->cands[l].push_back(kv.second);
+                    any |= !sc.empty();
+                }
+                if (!any)
+                    pr->stop.store(true, std::memory_order_release);
+                pr->owned.store(true, std::memory_order_release);
+            };
+            emit_pre(pre_plan, (int)pre_cap);
+        }
+
+        bool seen_moe = false;
         for (int l = 0; !coal && l < NL; l++) {
             Model* m = &at(l);
+            if (pr && !is_moe(l) && seen_moe && l < last_moe)
+                emit_pre(prev, (int)pre_cap);
+            seen_moe |= is_moe(l);
 
             // stage boundary: the residual through this stage's pinned staging, bf16 packed into the stages' half scratch
             if (l == m->l0 && l > 0) {
@@ -2426,6 +2570,7 @@ struct Pipe {
                     int nw = 0;
                     for (CpuLane* c : m->xc->lane)
                         nw += c->workers;
+                    Job* rd_trig = to_cpu;
                     if (do_stream) {
                         // the prefill's stream: the routing in a job of its own (count), which adds the stream's jobs
                         const int rows = m->xc->prefill_rows ? m->xc->prefill_rows : m->xc->min_rows;
@@ -2436,9 +2581,16 @@ struct Pipe {
                         xj->prep = [](Job& j) { j.items = 0; };
                         edge(count, xj);
                         count->cpu = [=, this](Job&, int) {
+                            if (pr) {
+                                pr->cur_layer.store(l, std::memory_order_release);
+                                if (l >= pr->last_moe)
+                                    pr->stop.store(true, std::memory_order_release);
+                                if (l > 0 && pr->owned.load(std::memory_order_acquire))
+                                    pxc->pre.purge_upto(l - 1, NE);
+                            }
                             auto xr = make_shared<Model::Stream>();
                             m->routing(*mo, l, T, nw, false, rows, xr.get(), false);
-                            stream_experts(s, m, l, T, xr, count, xj, *cbh);
+                            stream_experts(s, m, l, T, xr, count, xj, *cbh, pr);
                         };
 
                         // the CPU experts' inputs in a job of their own: count releases the stream's reads first
@@ -2447,9 +2599,28 @@ struct Pipe {
                         edge(count, inputs);
                         if (to_cpu_zl != to_cpu)
                             edge(to_cpu_zl, inputs);
-                        cpu_sum = cpu_experts(s, m, mo, l, T, inputs, [] {});
+                        rd_trig = inputs;
+                        cpu_sum = cpu_experts(s, m, mo, l, T, inputs, [] {}, pr);
                     } else
-                        cpu_sum = cpu_experts(s, m, mo, l, T, to_cpu, [=] { m->routing(*mo, l, T, nw, m->xc->tail && !s->prefill); });
+                        cpu_sum = cpu_experts(
+                            s, m, mo, l, T, to_cpu,
+                            [=] {
+                                if (pr) {
+                                    pr->cur_layer.store(l, std::memory_order_release);
+                                    if (l >= pr->last_moe)
+                                        pr->stop.store(true, std::memory_order_release);
+                                    if (l > 0 && pr->owned.load(std::memory_order_acquire))
+                                        pxc->pre.purge_upto(l - 1, NE);
+                                }
+                                m->routing(*mo, l, T, nw, m->xc->tail && !s->prefill);
+                            },
+                            pr);
+                    if (pr && l < last_moe) {
+                        // queued behind this layer's active q[1] reads: fills idle IO during CPU compute and tail
+                        emit_pre(rd_trig, (int)pre_cap);
+                        if (cpu_sum)
+                            emit_pre(cpu_sum, (int)pre_cap / 2);
+                    }
                 }
                 prev = prt;
             }
@@ -2484,6 +2655,21 @@ struct Pipe {
                 edge(xj, cb);
             *cbh = cb;
             prev = cb;
+        }
+
+        if (pr) {
+            Job* pre_end = add_job(s, stages[0]->cpu, K_COMBINE, -1);
+            pre_end->urgent = true;
+            pre_end->cpu = [pxc, pr](Job&, int) {
+                if (pr->owned.load(std::memory_order_acquire)) {
+                    pxc->pre.clear();
+                    pxc->pre_active.store(0, std::memory_order_release);
+                }
+            };
+            edge(prev, pre_end);
+            edge(pre_plan, pre_end);
+            for (Job* pf : pre_jobs)
+                edge(pf, pre_end);
         }
 
         // the head, its logits (or each row's candidates) to the CPU, then sampling

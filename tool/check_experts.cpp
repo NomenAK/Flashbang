@@ -208,5 +208,105 @@ int main() {
         assert(lru_on.at.count(7) && !lru_on.at.count(3) && lru_on.at.count(1));
     }
 
-    puts("expert exchanges, full preload, recent() EMA and score-gated BlobLru: OK");
+    // PreStage: disabled when layer_balanced=false; when layer_balanced=true, carves <= 1/8 of expert_dram_mib (at most
+    // PRE_CAP slots, 0 extra RAM, 0 writes to BlobLru), recycles slots on take/drop/purge, and stays idempotent on live
+    // set_dram() calls with unchanged budget
+    {
+        const size_t total = 256 * bytes;
+
+        ExpertCache c4_off;
+        c4_off.L[0].ldg = c4_off.L[0].ldd = 1;
+        c4_off.L[0].bytes = 4096;
+        c4_off.domains({ nullptr }, total);
+        assert(c4_off.pre.cap.load() == 0 && c4_off.dram[0]->cap == total && !c4_off.pre.acquire(bytes));
+
+        ExpertCache c4_on;
+        c4_on.layer_balanced = true;
+        c4_on.L[0].ldg = c4_on.L[0].ldd = 1;
+        c4_on.L[0].bytes = 4096;
+        c4_on.domains({ nullptr }, total);
+        assert(c4_on.pre.cap.load() == 32 && c4_on.pre.free_count() == 32);
+        assert(c4_on.dram[0]->cap == total - 32 * bytes);
+
+        vector<fio::BlobLru::Blob> held;
+        uint64_t g0 = 0;
+        for (int i = 0; i < 32; i++) {
+            uint64_t gi = 0;
+            auto b = c4_on.pre.acquire(bytes, &gi);
+            assert(b && b->size() == bytes);
+            if (i == 0)
+                g0 = gi;
+            else
+                assert(gi == g0);
+            held.push_back(std::move(b));
+        }
+        assert(c4_on.pre.free_count() == 0 && !c4_on.pre.acquire(bytes));
+
+        const uint64_t k0 = 0ull * ExpertCache::NE + 5;
+        const uint64_t k1 = 1ull * ExpertCache::NE + 7;
+        const uint64_t k2 = 2ull * ExpertCache::NE + 9;
+        memset(held[0]->data(), 0x11, bytes);
+        memset(held[1]->data(), 0x22, bytes);
+        memset(held[2]->data(), 0x33, bytes);
+        c4_on.pre.put(k0, std::move(held[0]), g0);
+        c4_on.pre.put(k1, std::move(held[1]), g0);
+        c4_on.pre.put(k2, std::move(held[2]), g0);
+        c4_on.pre.put(k1, std::move(held[3]), g0);   // duplicate drops and immediately recycles 1 slot
+        assert(c4_on.pre.free_count() == 1);
+        held.clear();
+        assert(c4_on.pre.free_count() == 29);
+
+        c4_on.set_dram(total);   // unchanged budget must not bump gen or wipe active PreStage entries
+        {
+            auto b1 = c4_on.pre.take(k1);
+            assert(b1 && (*b1)[0] == 0x22 && !c4_on.pre.take(k1));
+        }
+        assert(c4_on.pre.free_count() == 30);
+
+        c4_on.pre.purge_upto(1, ExpertCache::NE);   // drops layer 0, keeps layer 2
+        assert(c4_on.pre.free_count() == 31 && !c4_on.pre.take(k0));
+        {
+            auto b2 = c4_on.pre.take(k2);
+            assert(b2 && (*b2)[0] == 0x33);
+        }
+        assert(c4_on.pre.free_count() == 32);
+
+        // Live reconfiguration during an in-flight read: stale-generation put must be rejected without touching the new
+        // pool's map or free_slots
+        {
+            uint64_t g_old = 0, g_new = 0;
+            auto b_old = c4_on.pre.acquire(bytes, &g_old);
+            assert(b_old && g_old == g0 && c4_on.pre.free_count() == 31);
+            memset(b_old->data(), 0x44, bytes);
+
+            c4_on.set_dram(128 * bytes);   // resizes PreStage 32 -> 16 slots and advances gen
+            assert(c4_on.pre.cap.load() == 16 && c4_on.pre.free_count() == 16);
+            assert(c4_on.dram[0]->cap == 128 * bytes - 16 * bytes);
+            assert(!c4_on.pre.acquire(bytes + 64));   // mismatched payload rejected
+
+            c4_on.pre.put(k0, std::move(b_old), g_old);   // stale generation rejected and freed via old deleter
+            assert(!c4_on.pre.take(k0) && c4_on.pre.free_count() == 16);
+
+            auto b_new = c4_on.pre.acquire(bytes, &g_new);
+            assert(b_new && g_new != g_old && c4_on.pre.free_count() == 15);
+            memset(b_new->data(), 0x55, bytes);
+            c4_on.set_dram(128 * bytes);   // idempotent live reload preserves g_new
+            c4_on.pre.put(k0, std::move(b_new), g_new);
+            {
+                auto got = c4_on.pre.take(k0);
+                assert(got && (*got)[0] == 0x55);
+            }
+            assert(c4_on.pre.free_count() == 16);
+        }
+        assert(c4_on.dram[0]->at.empty() && c4_on.dram[0]->used == 0);   // 0 writes to BlobLru
+
+        c4_on.set_dram(40 * bytes);   // (40 / 8) = 5 < 8 -> disabled, full budget to BlobLru
+        assert(c4_on.pre.cap.load() == 0 && c4_on.dram[0]->cap == 40 * bytes && !c4_on.pre.acquire(bytes));
+        c4_on.set_dram(ExpertCache::NE * bytes);   // room for every non-resident bundle: nothing to read ahead
+        assert(c4_on.pre.cap.load() == 0 && c4_on.dram[0]->cap == ExpertCache::NE * bytes);
+        c4_on.set_dram(0);
+        assert(c4_on.pre.cap.load() == 0 && c4_on.dram[0]->cap == 0);
+    }
+
+    puts("expert exchanges, full preload, recent() EMA, score-gated BlobLru and PreStage: OK");
 }

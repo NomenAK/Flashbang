@@ -154,6 +154,7 @@ struct Job {
     uint8_t what = C_NONE;             // telemetry: what a copy moves
     uint8_t hold = 0;                  // GPU lanes with drafts_first: 1: no later step's compute job launches before its step's job of 2
     bool urgent = false;               // CPU/IO lanes: placed ahead of non-urgent jobs of the same class
+    bool low = false;                  // CPU/IO lanes: class 2 (runs only when classes 0 and 1 are empty)
     Step* st = nullptr;                // its step
     void* ev[2] = {};                  // GPU lanes: ev[1] the end cudaEvent_t (ev[0] unused)
 

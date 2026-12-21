@@ -261,9 +261,187 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         return false;
     }
 
+    // Opportunistic prefill prefetch buffer (layer_balanced): holds upcoming layers' highest-scoring non-resident,
+    // non-DRAM experts read during idle IO windows without writing to BlobLru. Its capacity (up to PRE_CAP bundles, at
+    // most an eighth of expert_dram_mib) is carved out of the DRAM cache budget so total RAM does not increase.
+    static constexpr size_t PRE_CAP = 128;
+    struct PreStage {
+        struct Pool {
+            mutex mu;
+            atomic<bool> enabled{ false };
+            atomic<int> free_slots{ 0 };   // remaining budget: pooled + live + in-flight + consumer-held <= cap
+            vector<unique_ptr<fio::BlobLru::Bytes>> v;
+        };
+        mutex mu;
+        unordered_map<uint64_t, fio::BlobLru::Blob> map;   // key -> prefetched blob waiting for its layer
+        atomic<size_t> cap{ 0 };                           // max live + in-flight + consumer-held blobs
+        atomic<size_t> bytes{ 0 };                         // the largest layer's bundle payload bytes
+        uint64_t gen = 0;                                  // incremented on every live configure() pool swap
+        shared_ptr<Pool> pool = make_shared<Pool>();
+
+        ~PreStage() {
+            clear();
+            if (pool) {
+                pool->enabled.store(false, std::memory_order_relaxed);
+                lock_guard pl(pool->mu);
+                pool->v.clear();
+            }
+        }
+
+        void configure(size_t nslots, size_t payload) {
+            auto np = make_shared<Pool>();
+            np->enabled.store(nslots > 0, std::memory_order_relaxed);
+            np->free_slots.store((int)nslots, std::memory_order_relaxed);
+            shared_ptr<Pool> old;
+            vector<fio::BlobLru::Blob> drop;
+            {
+                lock_guard l(mu);
+                if (cap.load(std::memory_order_relaxed) == nslots && bytes.load(std::memory_order_relaxed) == payload)
+                    return;
+                drop.reserve(map.size());
+                for (auto& kv : map)
+                    drop.push_back(std::move(kv.second));
+                map.clear();
+                old = std::move(pool);
+                pool = std::move(np);
+                gen++;
+                cap.store(nslots, std::memory_order_release);
+                bytes.store(payload, std::memory_order_release);
+            }
+            if (old) {
+                old->enabled.store(false, std::memory_order_relaxed);
+                lock_guard pl(old->mu);
+                old->v.clear();
+            }
+        }
+
+        int free_count() {
+            shared_ptr<Pool> p;
+            {
+                lock_guard l(mu);
+                p = pool;
+            }
+            return p ? p->free_slots.load(std::memory_order_relaxed) : 0;
+        }
+
+        // reserve one slot from the cap budget; returns nullptr when full or disabled (writes pool generation to out_gen)
+        fio::BlobLru::Blob acquire(size_t n, uint64_t* out_gen = nullptr) {
+            shared_ptr<Pool> p;
+            {
+                lock_guard l(mu);
+                if (!cap.load(std::memory_order_relaxed) || !n || bytes.load(std::memory_order_relaxed) != n)
+                    return nullptr;
+                p = pool;
+                if (out_gen)
+                    *out_gen = gen;
+            }
+            if (!p || !p->enabled.load(std::memory_order_relaxed))
+                return nullptr;
+            int f = p->free_slots.load(std::memory_order_relaxed);
+            while (f > 0 && !p->free_slots.compare_exchange_weak(f, f - 1, std::memory_order_acq_rel)) {}
+            if (f <= 0)
+                return nullptr;
+            heap::Scope scope(heap::Experts);
+            unique_ptr<fio::BlobLru::Bytes> raw;
+            {
+                lock_guard l(p->mu);
+                for (auto& b : p->v)
+                    if (b->size() == n) {
+                        raw = std::move(b);
+                        b = std::move(p->v.back());
+                        p->v.pop_back();
+                        break;
+                    }
+                if (!raw && !p->v.empty())
+                    p->v.pop_back();   // never keep mismatched buffers past cap
+            }
+            if (!raw) {
+                raw = make_unique<fio::BlobLru::Bytes>(n);
+                fio::mem_local(raw->data(), n);
+            }
+            return fio::BlobLru::Blob(raw.release(), [p](fio::BlobLru::Bytes* ptr) {
+                if (p->enabled.load(std::memory_order_relaxed)) {
+                    lock_guard l(p->mu);
+                    if (p->enabled.load(std::memory_order_relaxed)) {
+                        p->v.emplace_back(ptr);
+                        p->free_slots.fetch_add(1, std::memory_order_release);
+                        return;
+                    }
+                }
+                delete ptr;
+            });
+        }
+
+        void put(uint64_t k, fio::BlobLru::Blob b, uint64_t g) {
+            {
+                lock_guard l(mu);
+                if (g == gen && cap.load(std::memory_order_relaxed) && map.emplace(k, std::move(b)).second)
+                    return;
+            }
+            // stale generation, disabled, or duplicate b drops outside mu
+        }
+
+        fio::BlobLru::Blob take(uint64_t k) {
+            if (!cap.load(std::memory_order_acquire))
+                return nullptr;
+            lock_guard l(mu);
+            auto it = map.find(k);
+            if (it == map.end())
+                return nullptr;
+            auto b = std::move(it->second);
+            map.erase(it);
+            return b;
+        }
+
+        // drop unused prefetched blobs for layers <= max_layer outside mu
+        void purge_upto(int max_layer, int ne) {
+            if (!cap.load(std::memory_order_acquire))
+                return;
+            vector<fio::BlobLru::Blob> drop;
+            {
+                lock_guard l(mu);
+                const uint64_t lim = (uint64_t)(max_layer + 1) * ne;
+                for (auto it = map.begin(); it != map.end();) {
+                    if (it->first < lim) {
+                        drop.push_back(std::move(it->second));
+                        it = map.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+
+        void clear() {
+            vector<fio::BlobLru::Blob> drop;
+            {
+                lock_guard l(mu);
+                drop.reserve(map.size());
+                for (auto& kv : map)
+                    drop.push_back(std::move(kv.second));
+                map.clear();
+            }
+        }
+    } pre;
+    atomic<int> pre_active{ 0 };   // at most one prefill step drives PreStage at a time
+
     void set_dram(size_t total) {
+        size_t bsz = 0, cpu = 0;   // the largest bundle, every non-resident one
+        for (int l = 0; l < NL; l++)
+            if (L[l].bytes) {
+                bsz = std::max(bsz, L[l].payload());
+                cpu += (size_t)(NE - resident_of(l)) * L[l].payload();
+            }
+        size_t npre = 0;
+        if (layer_balanced && !full && !upload && bsz > 0 && !dram.empty() && total < cpu) {   // (else the cache holds them all)
+            npre = std::min<size_t>(PRE_CAP, (total / 8) / bsz);
+            if (npre < 8)
+                npre = 0;
+        }
+        pre.configure(npre, bsz);
+        const size_t rem = total > npre * bsz ? total - npre * bsz : 0;
         for (auto& c : dram)
-            c->set_cap(full ? 0 : total / dram.size());
+            c->set_cap(full ? 0 : rem / dram.size());
     }
 
     uint64_t dram_hits() const {

@@ -272,10 +272,10 @@ inline vector<thread> spawn(int n, CpuList cpus, bool background, function<void(
 // A pool of workers over queues. Worker w serves the queues serve[w] (its CPU domain's, then the shared one), taking
 // work items from the oldest ready job among them (urgent jobs first within each class), and when they are empty helps
 // with steal[w] (the other domains'); whoever finishes a job's last item completes it. A CpuLane is one queue of a pool;
-// the IO lane has a pool of its own. Each queue has two classes: prompt work (jobs of steps with prompt tokens) goes
+// the IO lane has a pool of its own. Each queue has three classes: prompt work (jobs of steps with prompt tokens) goes
 // only when no other work is ready, and only to the last lo_cap workers, so a prompt's hundreds of CPU experts a layer
 // neither hold up decoding steps nor stream through every core's caches (workers are pinned in core order: the last ones
-// share the last L3)
+// share the last L3); low work (reads ahead of need) goes after both, on at most cap_low's workers
 struct CpuPool {
     struct Item {   // a queued job, with its push order
         uint64_t seq;
@@ -284,7 +284,7 @@ struct CpuPool {
 
     mutex mu;
     condition_variable cv;
-    vector<deque<Item>> q[2];    // the queues: [0] everything else, [1] prompt work
+    vector<deque<Item>> q[3];    // the queues: [0] everything else, [1] prompt work, [2] background (low)
     vector<vector<int>> serve;   // per worker: the queues it takes from
     vector<vector<int>> steal;   // per worker: the queues it helps with
     CpuList pin;                 // per worker: its CPU (empty: not pinned)
@@ -292,6 +292,7 @@ struct CpuPool {
     vector<thread> th;
     uint64_t seq = 0;          // pushes so far
     int lo_cap = INT_MAX;      // the last workers that may run prompt work
+    int low_cap = INT_MAX;     // the last workers that may run class-2 (low) work
     int row0 = 0;              // the first worker's telemetry row
     bool quit = false;
 
@@ -304,9 +305,19 @@ struct CpuPool {
         cv.notify_all();
     }
 
+    void cap_low(int n) {   // n <= 0: every worker
+        {
+            lock_guard l(mu);
+            low_cap = n > 0 ? n : INT_MAX;
+        }
+
+        cv.notify_all();
+    }
+
     void start(int nq, const string& group) {
         q[0].resize(nq);
         q[1].resize(nq);
+        q[2].resize(nq);
         for (size_t w = 0; w < serve.size(); w++) {
             const int r = g_tel.add_row(wname[w], group);
             if (!w)
@@ -320,7 +331,8 @@ struct CpuPool {
     void push(int k, Job* j) {
         {
             lock_guard l(mu);
-            auto& dq = q[j->st && j->st->prefill > 0][k];
+            const int cls = j->low ? 2 : (j->st && j->st->prefill > 0 ? 1 : 0);
+            auto& dq = q[cls][k];
             if (j->urgent) {
                 auto it = dq.begin();
                 while (it != dq.end() && it->j->urgent)
@@ -336,6 +348,8 @@ struct CpuPool {
 
     // the queue of the oldest job of class c in worker w's queues, else in those it helps with (-1: none; urgent first)
     int pick(int w, int c) {
+        if (q[c].empty())
+            return -1;
         int k = -1;
         for (auto* s : { &serve[w], &steal[w] }) {
             for (int x : *s)
@@ -359,7 +373,7 @@ struct CpuPool {
             pin_thread(pin[w]);
         for (;;) {
             // the next item of the first ready job (urgent first, then oldest) of the first class with work
-            // (prompt work on the last lo_cap workers)
+            // (prompt work on the last lo_cap workers; class-2 low work on the last low_cap workers)
             Job* j;
             int item;
             {
@@ -367,8 +381,11 @@ struct CpuPool {
                 int k = -1, c = 0;
                 cv.wait(l, [&] {
                     k = pick(w, c = 0);
-                    if (k < 0 && w >= (int)serve.size() - lo_cap)
+                    if (k < 0 && w >= (int)serve.size() - lo_cap) {
                         k = pick(w, c = 1);
+                        if (k < 0 && w >= (int)serve.size() - low_cap)
+                            k = pick(w, c = 2);
+                    }
                     return quit || k >= 0;
                 });
 

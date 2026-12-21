@@ -2477,6 +2477,8 @@ int main(int argc, char** argv) {
     }
 
     CpuLane io(ndev + extra + 1, "IO", cfg.i("io_workers") > 0 ? cfg.i("io_workers") : workers);
+    if (xc.layer_balanced && io.pool)
+        io.pool->cap_low(std::clamp(io.workers / 2, 1, 8));   // cap class-2 prefetch to <= 8 IO workers so active reads never wait
     xc.io = &io;
     dxc.io = &io;
     pump.pool = &cpool;
