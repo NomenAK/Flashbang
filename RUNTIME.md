@@ -729,8 +729,9 @@ on the draft rows; each level of the chain (`mtp_depth`, 3 by default) runs the 
 row's `out` as h and its draft's embedding, while the draft head is at least `mtp_min_p` sure; those embeddings are
 token_embd's Q8_0 rows, which the GPU reads from a pinned copy in mapped host memory (0.8 GiB of RAM). Drafting slots
 keep a second state buffer and chain slots `mtp_depth` + 1, as QFN's (section 5); it drafts while at most 2 streams run, the
-chain in the first 2 slots (the auto `mtp_streams` and `mtp_chain_streams`). There is no DFlash2 drafter, and copied
-drafts are QFN's. The Q2 on an RTX 4090 and an RTX 3090 (`bench --gen 256 --preload wait` over the short goldens, greedy,
+chain in the first 2 slots (the auto `mtp_streams` and `mtp_chain_streams`). There is no DFlash2 drafter; copied
+drafts (`copy_drafts`, at most 3 here, section 2.1) also run without the MTP layer (`mtp 0`), for the state buffers alone.
+The Q2 on an RTX 4090 and an RTX 3090 (`bench --gen 256 --preload wait` over the short goldens, greedy,
 `split 23`), tok/s in all: one stream 92 without drafts, 124 - 126 with one a step (73% of drafts kept), 134 - 137 with
 the chain (66%); two streams 175, 175 and 188; at 3 and 4 streams drafts cost more than they bring (221 against 237 and
 282 - 294 against 305), so they stop at 2. On one RTX 3090, where about half the experts stay on the CPU (`bench --gen
