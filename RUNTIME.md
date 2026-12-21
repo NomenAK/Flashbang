@@ -144,7 +144,7 @@ and the conductor verifies drafts as DSF's (section 5): up to `mtp_depth` (auto 
 rows and drafts for `tool/dflash_ref.py`, a numpy reference of the drafter that checks the engine's drafts against its own
 and measures acceptance offline.
 
-Copied drafts (`copy_drafts`, with MTP or DFlash2; `rt/copy.h`): a sequence's own context drafts too, for text that
+Copied drafts (`copy_drafts`, with MTP or DFlash2, Mistral 5 Nano also with no drafter, at most 3; `rt/copy.h`): a sequence's own context drafts too, for text that
 repeats what came before (code being edited, quoted tool output). Each trigram of its tokens keeps the latest 4
 positions it ends at. After sampling next, the trigram of the last two tokens and next finds earlier occurrences; the
 one whose match reaches furthest back (up to 64 tokens) wins, and the tokens that followed it (running on into the copy
@@ -1009,7 +1009,7 @@ loop:
 - **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model and Inkling 64, every load; GLM 1;
   M5N and HY 2). A sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). QFN's and M5N's drafting
   slots (the first `mtp_streams`) keep two recurrent-state buffers, the first `mtp_chain_streams` of them (chain
-  slots) the larger of `mtp_depth` and `copy_drafts` (QFN) + 1: the kernels also write the state after each drafted step's tokens but its last to the next
+  slots) the larger of `mtp_depth` and `copy_drafts` (QFN, M5N) + 1: the kernels also write the state after each drafted step's tokens but its last to the next
   buffers in turn, and a step that keeps acc of its n tokens continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
   row normally and keeping its draft only if it comes out is exact for any sampling.
 - **Undo log** (the dense models, `UndoLog` in `rt/ops.h`): a slot has one state buffer whatever it drafts. A step with

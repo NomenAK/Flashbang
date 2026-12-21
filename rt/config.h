@@ -197,7 +197,8 @@ struct Config {
             "prompt and its output so far: what followed the longest earlier match of its last tokens), in place of the "
             "drafter's where they are expected to bring more tokens a second; a step verifies those whose chance pays for its "
             "rows (one stream editing code: 1.5 - 1.9 times as fast; new code: -4% to +6%: TUNING.md). A chain slot "
-            "(mtp_chain_streams) keeps a state buffer per draft (Flash Next 57 MiB in bf16, the 35B 32 MiB; 0: off)");
+            "(mtp_chain_streams) keeps a state buffer per draft (Flash Next 57 MiB in bf16, the 35B 32 MiB; 0: off). Mistral 5 "
+            "Nano: at most 3, with mtp 0 too");
         add("mtp_expert_mib", "1024", "restart", "Model and server", "int", "",
             "DSF: VRAM on the last GPU for the DSpark drafter's hottest experts (the rest compute on the CPU from a DRAM copy of all "
             "of them, 4.2 GiB; -1: every one on the GPU)");
