@@ -1144,11 +1144,157 @@ static void drive_mxfp4_vnni(const GemmArgs& g) {
             store_row(g.out, pan[i], g.nb, g.C + (size_t)(g.m0 + i) * g.ldc + row_bytes(g.out, n0));
     }
 }
+
+// Q2_K / Q3_K x Q8_K direct micro-kernel: a block's 64 bytes of 2-bit codes are one vector, whose 4 shifts give 4 planes
+// of 64 codes, a 128-bit lane each of the groups 2j, 2j + 1, 8 + 2j, 9 + 2j. vpdpbusd sums 4 products (they fit int16),
+// vpdpwssd applies the groups' integer scales, one float step per block.
+template <class W> struct PlanesK;
+
+template <> struct PlanesK<Q2_K> {
+    __m512i m3 = _mm512_set1_epi8(3), sh[4];
+    __m128i m15 = _mm_set1_epi8(15);
+    FB_INLINE PlanesK() {
+        for (int j = 0; j < 4; j++)   // group g's scale byte to each dword of its lane
+            sh[j] = _mm512_or_si512(_mm512_set1_epi32((int)0x80808000), lanes(2 * j, 2 * j + 1, 2 * j + 8, 2 * j + 9));
+    }
+    static FB_INLINE __m512i lanes(int a, int b, int c, int d) { return _mm512_setr_epi32(a, a, a, a, b, b, b, b, c, c, c, c, d, d, d, d); }
+
+    // u: the codes, sc: their scales as int32 lanes, side: per group, the factor of the activations' sums (the mins)
+    FB_INLINE void dec(const blk_q2_K& b, __m512i* u, __m512i* sc, __m256i& side) const {
+        const __m512i x = _mm512_loadu_si512(b.qs);
+        const __m128i s = _mm_loadu_si128((const __m128i*)b.scales);
+        const __m512i s4 = _mm512_broadcast_i32x4(_mm_and_si128(s, m15));
+        u[0] = _mm512_and_si512(x, m3);
+        u[1] = _mm512_and_si512(_mm512_srli_epi16(x, 2), m3);
+        u[2] = _mm512_and_si512(_mm512_srli_epi16(x, 4), m3);
+        u[3] = _mm512_and_si512(_mm512_srli_epi16(x, 6), m3);
+        for (int j = 0; j < 4; j++)
+            sc[j] = _mm512_shuffle_epi8(s4, sh[j]);
+        side = _mm256_cvtepu8_epi16(_mm_and_si128(_mm_srli_epi16(s, 4), m15));
+    }
+
+    FB_INLINE __m512 add(__m512 acc, const blk_q2_K& b, float da, __m512i dot, __m256i sums) const {
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_set1_ps(f16(b.d) * da), acc);
+        return _mm512_fnmadd_ps(_mm512_cvtepi32_ps(_mm512_zextsi256_si512(sums)), _mm512_set1_ps(f16(b.dmin) * da), acc);
+    }
+};
+
+template <> struct PlanesK<Q3_K> {
+    __m512i m3 = _mm512_set1_epi8(3), m7 = _mm512_set1_epi8(7), sh4 = _mm512_setr_epi64(0, 0, 0, 0, 4, 4, 4, 4), sh[4];
+    FB_INLINE PlanesK() {
+        for (int j = 0; j < 4; j++)   // group g's int16 scale to the low half of each dword of its lane
+            sh[j] = PlanesK<Q2_K>::lanes(2 * j, 2 * j + 1, 2 * j + 8, 2 * j + 9);
+    }
+
+    // u: the codes + 4 (0..7), so that side, the scales, takes 4 times the activations' sums off
+    FB_INLINE void dec(const blk_q3_K& b, __m512i* u, __m512i* sc, __m256i& side) const {
+        const __m512i x = _mm512_loadu_si512(b.qs);
+        const __m256i hm = _mm256_loadu_si256((const __m256i*)b.hmask);
+        const __m512i h = _mm512_srlv_epi64(_mm512_broadcast_i64x4(hm), sh4);   // bit j of a byte: plane j
+        // (low & 3 | high & 4) from the codes and the high bits shifted to bit 2: a select by m3, then & 7
+        u[0] = _mm512_and_si512(_mm512_ternarylogic_epi32(m3, x, _mm512_slli_epi16(h, 2), 0xCA), m7);
+        u[1] = _mm512_and_si512(_mm512_ternarylogic_epi32(m3, _mm512_srli_epi16(x, 2), _mm512_slli_epi16(h, 1), 0xCA), m7);
+        u[2] = _mm512_and_si512(_mm512_ternarylogic_epi32(m3, _mm512_srli_epi16(x, 4), h, 0xCA), m7);
+        u[3] = _mm512_and_si512(_mm512_ternarylogic_epi32(m3, _mm512_srli_epi16(x, 6), _mm512_srli_epi16(h, 1), 0xCA), m7);
+        const __m128i t = _mm_loadu_si128((const __m128i*)(b.qs + 60));   // the 12 bytes of scales are its dwords 1 - 3
+        const __m128i lo = _mm_and_si128(_mm_srlv_epi32(_mm_shuffle_epi32(t, _MM_SHUFFLE(2, 1, 2, 1)), _mm_setr_epi32(0, 0, 4, 4)), _mm_set1_epi8(15));
+        const __m128i hi = _mm_and_si128(_mm_srlv_epi32(_mm_shuffle_epi32(t, _MM_SHUFFLE(3, 3, 3, 3)), _mm_setr_epi32(0, 2, 4, 6)), _mm_set1_epi8(3));
+        const __m256i s = _mm256_cvtepi8_epi16(_mm_sub_epi8(_mm_or_si128(lo, _mm_slli_epi16(hi, 4)), _mm_set1_epi8(32)));
+        const __m512i s16 = _mm512_broadcast_i64x4(s);   // not a cast: side may live in memory, and a wider reload stalls
+        side = s;
+        for (int j = 0; j < 4; j++)
+            sc[j] = _mm512_maskz_permutexvar_epi16(0x55555555, sh[j], s16);
+    }
+
+    FB_INLINE __m512 add(__m512 acc, const blk_q3_K& b, float da, __m512i dot, __m256i sums) const {
+        dot = _mm512_sub_epi32(dot, _mm512_zextsi256_si512(_mm256_slli_epi32(sums, 2)));
+        return _mm512_fmadd_ps(_mm512_cvtepi32_ps(dot), _mm512_set1_ps(f16(b.d) * da), acc);
+    }
+};
+
+// the sums of 4 vectors
+FB_INLINE __m128 hsum4x16(const __m512* a) {
+    __m256 h[4];
+    for (int j = 0; j < 4; j++)
+        h[j] = _mm256_add_ps(_mm512_castps512_ps256(a[j]), _mm512_extractf32x8_ps(a[j], 1));
+    const __m256 t = _mm256_hadd_ps(_mm256_hadd_ps(h[0], h[1]), _mm256_hadd_ps(h[2], h[3]));
+    return _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));
+}
+
+template <class W, int RM>
+FB_NOINLINE void mk_qk_vnni(const uint8_t* const* a, const uint8_t* const* w, int k0, int k1, float* out, int ldo) {
+    using B = typename W::B;
+    const PlanesK<W> pl;
+    __m512 acc[RM][4];
+    for (int i = 0; i < RM; i++)
+        for (int j = 0; j < 4; j++)
+            acc[i][j] = _mm512_setzero_ps();
+    for (int b = k0 / 256; b < k1 / 256; b++) {
+        const blk_q8_K* ab[RM];
+        __m512i av[RM][4];
+        for (int i = 0; i < RM; i++) {
+            ab[i] = (const blk_q8_K*)a[i] + b;
+            for (int p = 0; p < 4; p++)
+                av[i][p] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*)(ab[i]->qs + 32 * p))),
+                                              _mm256_loadu_si256((const __m256i*)(ab[i]->qs + 128 + 32 * p)), 1);
+        }
+
+        for (int j = 0; j < 4; j++) {
+            const B& wb = ((const B*)w[j])[b];
+            _mm_prefetch((const char*)&wb + kPF, _MM_HINT_T0);
+            _mm_prefetch((const char*)&wb + kPF + 64, _MM_HINT_T0);
+            __m512i u[4], sc[4];
+            __m256i side;
+            pl.dec(wb, u, sc, side);
+            for (int i = 0; i < RM; i++) {
+                __m512i dot = _mm512_setzero_si512();
+                for (int p = 0; p < 4; p++)
+                    dot = _mm512_dpwssd_epi32(dot, _mm512_dpbusd_epi32(_mm512_setzero_si512(), u[p], av[i][p]), sc[p]);
+                const __m256i sums = _mm256_madd_epi16(side, _mm256_loadu_si256((const __m256i*)ab[i]->bsums));
+                acc[i][j] = pl.add(acc[i][j], wb, ab[i]->d, dot, sums);
+            }
+        }
+    }
+
+    for (int i = 0; i < RM; i++)
+        _mm_storeu_ps(out + i * ldo, _mm_add_ps(_mm_loadu_ps(out + i * ldo), hsum4x16(acc[i])));
+}
+
+template <class W> void drive_qk_vnni(const GemmArgs& g) {
+    alignas(64) float pan[4][256];
+    for (int n0 = g.n0; n0 < g.n1; n0 += g.nb) {
+        for (int m0 = g.m0; m0 < g.m1;) {
+            const int rem = g.m1 - m0, rm = rem == 5 ? 3 : imin(rem, 4);
+            const uint8_t* ap[4];
+            for (int i = 0; i < rm; i++)
+                ap[i] = g.A + (size_t)(m0 + i) * g.lda;
+            memset(pan, 0, (size_t)rm * 256 * sizeof(float));
+            for (int j = 0; j < g.nb; j += 4) {
+                const uint8_t* wp[4];
+                for (int jj = 0; jj < 4; jj++)
+                    wp[jj] = g.W + (size_t)(n0 + j + jj) * g.ldw;
+                (rm == 1   ? mk_qk_vnni<W, 1>
+                 : rm == 2 ? mk_qk_vnni<W, 2>
+                 : rm == 3 ? mk_qk_vnni<W, 3>
+                           : mk_qk_vnni<W, 4>)(ap, wp, 0, g.K, &pan[0][j], 256);
+            }
+
+            for (int i = 0; i < rm; i++)
+                store_row(g.out, pan[i], g.nb, g.C + (size_t)(m0 + i) * g.ldc + row_bytes(g.out, n0));
+            m0 += rm;
+        }
+    }
+}
 #endif
 
 template <class W, class A> void gemm_i8(const GemmArgs& g) {
     const int M = g.m1 - g.m0;
 #if FB_ISA == FB_AVX512VNNI
+    // measured on Zen 4: direct pays up to at least 64 rows in Q2_K; in Q3_K up to 32, the packed path is as fast from about 40
+    if constexpr ((W::id == T_Q2_K || W::id == T_Q3_K) && A::id == T_Q8_K)
+        if (M > 0 && M <= (W::id == T_Q2_K ? 64 : 32) && g.K % 256 == 0 && g.nb % 4 == 0 && g.nb <= 256)
+            return drive_qk_vnni<W>(g);
+
     // measured on Zen 4, Zen 5 and Emerald Rapids: direct takes half the packed path's time for 1 or 2 rows, as long for
     // 5, and up to 3.5 times as long for 64
     if constexpr (W::id == T_MXFP4 && A::id == T_Q8_0) {
