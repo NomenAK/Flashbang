@@ -221,6 +221,94 @@ int main() {
         assert(lru_on.at.count(7) && !lru_on.at.count(3) && lru_on.at.count(1));
     }
 
+    // BlobLru::Spare with mixed blob sizes: reuses exact-size buffers LIFO, evicts oldest of largest mismatched bucket
+    // on a full miss, balances buckets in the deleter without thrashing, and drops stale entries below pool cap
+    {
+        fio::BlobLru mix;
+        mix.pool = 4;
+        mix.set_cap(4096);
+        const size_t sA = 1024, sB = 2048;
+        auto count_sz = [&](size_t sz) {
+            size_t c = 0;
+            for (const auto& e : mix.sp->v)
+                c += e.sz == sz;
+            return c;
+        };
+        auto check_ordered = [&] {
+            for (size_t i = 1; i < mix.sp->v.size(); i++)
+                assert(mix.sp->v[i - 1].t < mix.sp->v[i].t);
+        };
+
+        // 1. Fill pool with sA
+        {
+            vector<fio::BlobLru::Blob> hold;
+            for (int i = 0; i < 4; i++)
+                hold.push_back(mix.blob(sA));
+        }
+        assert(mix.sp->v.size() == 4 && count_sz(sA) == 4 && count_sz(sB) == 0);
+        check_ordered();
+
+        // 2. Full-pool miss on sB drops one oldest sA, returns sB on drop, and reuses the same sB buffer LIFO
+        const uint8_t* ptr_b = nullptr;
+        {
+            auto b = mix.blob(sB);
+            assert(b->size() == sB && mix.sp->v.size() == 3 && count_sz(sA) == 3);
+            ptr_b = b->data();
+        }
+        assert(mix.sp->v.size() == 4 && count_sz(sA) == 3 && count_sz(sB) == 1);
+        check_ordered();
+        {
+            auto b2 = mix.blob(sB);
+            assert(b2->data() == ptr_b && mix.sp->v.size() == 3);
+        }
+        assert(mix.sp->v.size() == 4 && count_sz(sA) == 3 && count_sz(sB) == 1);
+
+        // 3. Deleter rebalances from 3/1 to 2/2 when pool is full, then stops (no thrash on 3rd sB return)
+        {
+            auto b0 = mix.blob(sB);   // hits pooled sB -> v has 3 sA
+            auto b1 = mix.blob(sB);   // miss -> fresh sB
+            auto b2 = mix.blob(sB);   // miss -> fresh sB
+            b0.reset();               // fills pool back to 4 (3 sA, 1 sB)
+            assert(mix.sp->v.size() == 4 && count_sz(sA) == 3 && count_sz(sB) == 1);
+            b1.reset();               // full pool, bc(3) > mine(1) + 1 -> evicts oldest sA -> 2 sA, 2 sB
+            assert(mix.sp->v.size() == 4 && count_sz(sA) == 2 && count_sz(sB) == 2);
+            b2.reset();               // full pool, bc(2) <= mine(2) + 1 -> freed, stays 2 sA, 2 sB
+            assert(mix.sp->v.size() == 4 && count_sz(sA) == 2 && count_sz(sB) == 2);
+            check_ordered();
+        }
+
+        // 4. Alternating bursts of 2 sA + 2 sB reuse the same buffers with zero fresh allocations
+        {
+            auto a0 = mix.blob(sA), a1 = mix.blob(sA), b0 = mix.blob(sB), b1 = mix.blob(sB);
+            const uint8_t *pa0 = a0->data(), *pa1 = a1->data(), *pb0 = b0->data(), *pb1 = b1->data();
+            a0.reset();
+            a1.reset();
+            b0.reset();
+            b1.reset();
+            auto a2 = mix.blob(sA), a3 = mix.blob(sA), b2 = mix.blob(sB), b3 = mix.blob(sB);
+            assert((a2->data() == pa0 && a3->data() == pa1) || (a2->data() == pa1 && a3->data() == pa0));
+            assert((b2->data() == pb0 && b3->data() == pb1) || (b2->data() == pb1 && b3->data() == pb0));
+        }
+
+        // 5. Below pool cap, a stale mismatched front entry (>= 16 * lim ticks old) is dropped on a miss
+        mix.set_cap(0);
+        mix.set_cap(4096);
+        {
+            auto b = mix.blob(sB);
+        }
+        assert(mix.sp->v.size() == 1 && count_sz(sB) == 1);
+        for (int i = 0; i < 40; i++) {
+            auto a = mix.blob(sA);
+        }
+        assert(mix.sp->v.size() == 2 && count_sz(sB) == 1 && count_sz(sA) == 1);
+        {
+            auto a1 = mix.blob(sA);   // takes pooled sA -> only stale sB remains at front
+            auto a2 = mix.blob(sA);   // miss with v.size() < lim and age >= 16 * 4 -> drops stale sB
+            assert(mix.sp->v.empty());
+        }
+        assert(mix.sp->v.size() == 2 && count_sz(sA) == 2 && count_sz(sB) == 0);
+    }
+
     // PreStage: disabled when layer_balanced=false; when layer_balanced=true, carves <= 1/8 of expert_dram_mib (at most
     // PRE_CAP slots, 0 extra RAM, 0 writes to BlobLru), recycles slots on take/drop/purge, and stays idempotent on live
     // set_dram() calls with unchanged budget

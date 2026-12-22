@@ -404,9 +404,33 @@ struct BlobLru {
     using Bytes = vector<uint8_t, PageAlloc<uint8_t>>;
     using Blob = shared_ptr<Bytes>;
     struct Spare {
+        struct Entry {
+            unique_ptr<Bytes> b;
+            size_t sz;
+            uint64_t t;
+        };
         mutex mu;
         atomic<bool> enabled{ true };
-        vector<unique_ptr<Bytes>> v;
+        uint64_t tick = 0;
+        vector<Entry> v;
+
+        // oldest entry of the largest size bucket (excluding skip): { index, count }
+        pair<size_t, size_t> victim(size_t skip) const {
+            size_t bi = 0, bc = 0;
+            for (size_t i = 0; i < v.size(); i++) {
+                const size_t sz = v[i].sz;
+                if (sz == skip)
+                    continue;
+                size_t c = 0;
+                for (size_t j = i; j < v.size(); j++)
+                    c += v[j].sz == sz;
+                if (c > bc) {   // strict > keeps the oldest entry of each bucket and breaks ties by age
+                    bc = c;
+                    bi = i;
+                }
+            }
+            return { bi, bc };
+        }
     };
     mutex mu;
     list<pair<uint64_t, Blob>> lru;                                     // most recent first
@@ -477,18 +501,32 @@ struct BlobLru {
     // an n-byte blob for a load: a spare one of that size, else a new one; returns to sp when its last holder drops it
     Blob blob(size_t n) {
         heap::Scope scope(tag);
-        unique_ptr<Bytes> raw;
+        unique_ptr<Bytes> raw, drop;
         const size_t lim = pool;
         if (lim) {
             lock_guard l(sp->mu);
-            for (auto& b : sp->v)
-                if (b->size() == n) {
-                    raw = std::move(b);
-                    b = std::move(sp->v.back());
-                    sp->v.pop_back();
+            const uint64_t now = ++sp->tick;
+            for (size_t i = sp->v.size(); i-- > 0;)
+                if (sp->v[i].sz == n) {
+                    raw = std::move(sp->v[i].b);
+                    sp->v.erase(sp->v.begin() + i);
                     break;
                 }
+            if (!raw && !sp->v.empty()) {
+                // on a miss, free one mismatched spare when full or when the oldest entry has gone stale
+                if (sp->v.size() >= lim) {
+                    auto [bi, bc] = sp->victim(n);
+                    if (bc) {
+                        drop = std::move(sp->v[bi].b);
+                        sp->v.erase(sp->v.begin() + bi);
+                    }
+                } else if (now - sp->v.front().t >= (uint64_t)lim * 16) {
+                    drop = std::move(sp->v.front().b);
+                    sp->v.erase(sp->v.begin());
+                }
+            }
         }
+        drop.reset();
         if (!raw) {
             raw = make_unique<Bytes>(n);
             mem_local(raw->data(), n);   // on the node of this thread (first-touch on the load/copy that follows)
@@ -497,14 +535,28 @@ struct BlobLru {
             return Blob(raw.release());
         auto s = sp;
         return Blob(raw.release(), [s, lim](Bytes* p) {
+            unique_ptr<Bytes> own(p);
             if (s->enabled.load(std::memory_order_relaxed)) {
                 lock_guard l(s->mu);
-                if (s->enabled.load(std::memory_order_relaxed) && s->v.size() < lim) {
-                    s->v.emplace_back(p);
-                    return;
+                if (s->enabled.load(std::memory_order_relaxed)) {
+                    const size_t sz = own->size();
+                    const uint64_t now = ++s->tick;
+                    if (s->v.size() < lim) {
+                        s->v.push_back({ std::move(own), sz, now });
+                    } else {
+                        size_t mine = 0;
+                        for (const auto& e : s->v)
+                            mine += e.sz == sz;
+                        auto [bi, bc] = s->victim(sz);
+                        if (bc > mine + 1) {
+                            unique_ptr<Bytes> old = std::move(s->v[bi].b);
+                            s->v.erase(s->v.begin() + bi);
+                            s->v.push_back({ std::move(own), sz, now });
+                            own = std::move(old);
+                        }
+                    }
                 }
             }
-            delete p;
         });
     }
 
