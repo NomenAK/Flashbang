@@ -815,8 +815,8 @@ static vector<Golden> read_goldens(const string& path) {
 
 // The startup GEMV benchmark on each GPU, over the qkv weights of up to 12 GDN layers (~130 MB, more than any L2; DSF:
 // the q_b weights, ~350 MB; Muse Glimmer: the attention's q): ms per weight matrix at 4 rows (the GEMV or the MMA, as the
-// engine picks)
-static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, string name = "attn_qkv") {
+// engine picks), a decode step's, and at 256, a prompt step's
+static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, vector<double>& gemm_ms, string name = "attn_qkv") {
     if (name == "attn_qkv" && !tc.model.find("blk.0.attn_qkv.weight"))
         name = "attn_qkv_gate";   // fused with the output gate's (llama.cpp's)
     // of one format: the first layer's (a Q4_K_M file mixes q4_K and q6_K layers), or with fewer than 12 layers of it
@@ -839,7 +839,7 @@ static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, strin
     ts.resize(std::min<size_t>(ts.size(), 12));
 
     const fbr::Tensor& t = *ts[0];
-    const int K = (int)t.ne[0], N = (int)t.ne[1], M = 4;
+    const int K = (int)t.ne[0], N = (int)t.ne[1], M = 256;
     for (int d = 0; d < ndev; d++) {
         CK(cudaSetDevice(d));
         cu_init();
@@ -864,26 +864,27 @@ static void bench_gemv(TensorCache& tc, int ndev, vector<double>& gemv_ms, strin
         cudaEvent_t e0, e1;
         CK(cudaEventCreate(&e0));
         CK(cudaEventCreate(&e1));
-        auto best = [&](int m, CuPath how) {   // the best of 3 (the display GPU has other work)
+        auto best = [&](int m, int reps, CuPath how) {   // the best of 20 (the display GPU has other work)
             for (size_t i = 0; i < ts.size(); i++)
                 cu_gemm(t.type, w[i], t.nb1(), a, c, m, N, K, how);
             double b = 1e9;
-            for (int trial = 0; trial < 3; trial++) {
+            for (int trial = 0; trial < 20; trial++) {
                 CK(cudaEventRecord(e0, cudaStreamPerThread));
-                for (int r = 0; r < 5; r++)
+                for (int r = 0; r < reps; r++)
                     for (size_t i = 0; i < ts.size(); i++)
                         cu_gemm(t.type, w[i], t.nb1(), a, c, m, N, K, how);
                 CK(cudaEventRecord(e1, cudaStreamPerThread));
                 CK(cudaEventSynchronize(e1));
                 float ms;
                 CK(cudaEventElapsedTime(&ms, e0, e1));
-                b = std::min(b, ms / (5.0 * ts.size()));
+                b = std::min(b, ms / ((double)reps * ts.size()));
             }
 
             return b;
         };
 
-        gemv_ms[d] = best(4, CU_AUTO);
+        gemv_ms[d] = best(4, 5, CU_AUTO);
+        gemm_ms[d] = best(M, 1, CU_AUTO);
 
         CK(cudaEventDestroy(e0));
         CK(cudaEventDestroy(e1));
@@ -1622,8 +1623,8 @@ int main(int argc, char** argv) {
     auto kv_pages = [&] { return std::max(cfg.i("kv_pages") > 0 ? cfg.i("kv_pages") : auto_pages, context_pages()); };
 
     // ---- layer split and expert residency: the free VRAM of each GPU, less its reserve, dense weights and stage
-    // buffers, holds experts. Default split: layers in proportion to each GPU's speed on a decode-sized GEMV over real
-    // weights, one without experts counting as 0.6.
+    // buffers, holds experts. Default split: layers in proportion to each GPU's speed on a decode-sized GEMV and a
+    // prompt-sized GEMM over real weights, one without experts counting as 0.6; moved toward the expert caches where experts spill.
     typename A::XC xc;
     xc.full = cfg.b("expert_preload_all");
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
@@ -1722,7 +1723,8 @@ int main(int argc, char** argv) {
 
     // the layer ranges from the split setting (each GPU's first layer after the first one's), else in proportion to the GPUs' speed, layer
     // l counting as cost[l] and the head as hl layers on the last
-    vector<double> gemv_ms(ndev, 1.0);   // per GPU: the startup GEMV benchmark
+    vector<double> gemv_ms(ndev, 1.0), gemm_ms(ndev, 1.0);   // per GPU: the startup benchmark, decode- and prompt-sized
+    vector<double> layer_ms(ndev, 1.0);                      // their geometric mean: a layer's relative time
     const vector<int> sp = cfg.list("split");
     const bool auto_split = (int)sp.size() != ndev - 1 || std::any_of(sp.begin(), sp.end(), [](int v) { return v <= 0; });
     auto set_bounds = [&](const vector<double>& cost, double hl) {
@@ -1732,12 +1734,12 @@ int main(int argc, char** argv) {
             bnd.insert(bnd.end(), sp.begin(), sp.end());
         } else {
             double tot = 0, acc = 0, all = 0, sum = 0;
-            for (double t : gemv_ms)
+            for (double t : layer_ms)
                 tot += 1 / t;
             for (double c : cost)
                 all += c;
             for (int d = 0, l = 0; d + 1 < ndev; d++) {
-                acc += 1 / gemv_ms[d] / tot;
+                acc += 1 / layer_ms[d] / tot;
                 while (l < nl && sum + cost[l] / 2 <= (all + hl) * acc)   // the nearest boundary
                     sum += cost[l++];
                 bnd.push_back(std::clamp(l, bnd.back() + 2, nl - 2 * (ndev - 1 - d)));
@@ -1761,19 +1763,22 @@ int main(int argc, char** argv) {
         return r;
     };
 
-    auto gemv_str = [&] {   // "GPU0 27.9 us, GPU1 36.7 us"
+    auto gemv_str = [&] {   // "GPU0 27.9 / 95 us, GPU1 36.7 / 210 us"
         string r;
         char b[64];
         for (int d = 0; d < ndev; d++) {
-            snprintf(b, sizeof b, "%sGPU%d %.1f us", d ? ", " : "", gpu_no(d), gemv_ms[d] * 1e3);
+            snprintf(b, sizeof b, "%sGPU%d %.1f / %.0f us", d ? ", " : "", gpu_no(d), gemv_ms[d] * 1e3, gemm_ms[d] * 1e3);
             r += b;
         }
 
         return r;
     };
 
-    if (ndev > 1 && auto_split)
-        bench_gemv(tc, ndev, gemv_ms, dense && dn::mg ? "attn_q" : A::gemv_weight());   // (Muse Glimmer has no GDN layers)
+    if (ndev > 1 && auto_split) {
+        bench_gemv(tc, ndev, gemv_ms, gemm_ms, dense && dn::mg ? "attn_q" : A::gemv_weight());   // (Muse Glimmer has no GDN layers)
+        for (int d = 0; d < ndev; d++)
+            layer_ms[d] = sqrt(gemv_ms[d] * gemm_ms[d]);
+    }
 
     // ---- the context, the slots and the KV pages, those left to auto (0). spare(d): GPU d's VRAM beside the whole model, its
     // workspaces and state, and slack (negative: that much short)
@@ -1943,7 +1948,7 @@ int main(int argc, char** argv) {
             }
 
             hl = xb * dn::NL / lb;
-            printf("decode GEMV (attn_qkv of 12 layers, 4 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
+            printf("layer speed (attn_qkv of 12 layers, 4 / 256 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
         }
 
         set_bounds(vector<double>(dn::NL, 1), hl);
@@ -2087,7 +2092,7 @@ int main(int argc, char** argv) {
             for (int l = 0; l < A::NL; l++)
                 lb += dl[l] + A::NE * (1 - std::pow(1 - (double)A::TOPK / A::NE, 16)) * xc.L[l].bytes;
             hl = (double)tc.model.get("output.weight").size * A::NL / lb;
-            printf("decode GEMV (attn_qkv of 12 layers, 4 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
+            printf("layer speed (attn_qkv of 12 layers, 4 / 256 rows): %s; the head as %.1f layers\n", gemv_str().c_str(), hl);
         }
 
         vector<double> cost(A::NL, 1);
@@ -2116,6 +2121,51 @@ int main(int argc, char** argv) {
         }
 
         size_state(true, cuts);
+
+        // where experts spill, a split by speed alone can give a fast GPU more layers than its expert cache serves: stage
+        // boundaries moved while that lowers the slowest stage's time plus the routings the CPU would compute, in layers of
+        // the slowest GPU. A layer all of whose routings miss counts as MISS of them (Flash Next Q3, 4090 + 3090 + 5950X:
+        // about 1 with 8 streams decoding, 27 in prompt steps)
+        bool spill = false;
+        slack = 0;
+        for (int d = 0; d < ndev; d++)
+            spill |= spare(d) < 0;
+        if (ndev > 1 && auto_split && !must_fit && spill) {
+            constexpr double MISS = 4;
+            const double slow = *std::max_element(layer_ms.begin(), layer_ms.end());
+            auto time = [&] {
+                double t = 0;
+                for (int d = 0; d < ndev; d++) {
+                    double c = d == ndev - 1 ? hl : 0;
+                    for (int l = bnd[d]; l < bnd[d + 1]; l++)
+                        c += cost[l];
+                    t = std::max(t, c * layer_ms[d] / slow);
+                }
+                const double all = (double)xc.total() + A::NL * A::NE;   // (as fill counts them)
+                return t + MISS * A::NL * (1 - xc.fill(gpu_of(), caps(), false) / all);
+            };
+            const string speed = ranges();
+            double t = time();
+            for (bool moved = true; moved;) {
+                moved = false;
+                const vector<int> was = bnd;
+                vector<int> best = bnd;
+                for (int d = 1; d < ndev; d++)
+                    for (int step : { -2, -1, 1, 2 }) {
+                        const int i = (int)(std::find(cuts.begin(), cuts.end(), was[d]) - cuts.begin()) + step;
+                        if (i < 0 || i >= (int)cuts.size() || cuts[i] < was[d - 1] + 2 || cuts[i] > was[d + 1] - 2)
+                            continue;
+
+                        bnd = was;
+                        bnd[d] = cuts[i];
+                        if (const double n = time(); n < t - 1e-6)
+                            t = n, best = bnd, moved = true;
+                    }
+                bnd = best;
+            }
+            if (ranges() != speed)
+                printf("split: %s for the expert caches, not %s\n", ranges().c_str(), speed.c_str());
+        }
 
         // the residency: the hottest experts that fit (INK: every expert, or nothing runs)
         cap = caps();
@@ -3232,7 +3282,7 @@ int main(int argc, char** argv) {
         for (auto& g : *segs) {
             qfn::Seq* q = g.sq;
             const int end = (int)(q->toks.size() + q->ahead.size() + g.tok.size());
-            const bool can = !dense && cfg.i("prefill_overlap") > 1 && !sig && g.prompt && !q->pending.empty() &&
+            const bool can = cfg.i("prefill_overlap") > 1 && !sig && g.prompt && !q->pending.empty() &&
                              !std::binary_search(q->keep.begin(), q->keep.end(), end);
             q->chain = can ? sig = make_shared<qfn::Chain>() : nullptr;
         }
@@ -3248,7 +3298,7 @@ int main(int argc, char** argv) {
             if ((A::qfn || A::glm || A::m5n) && (has_df ? g.sq->slot >= n2 : !mtp))
                 g.sq->mtp_ok = false;
 
-        Step* s = fl[w].s = dense ? dpipes[w].plan(segs, next_id++, mtp) : pipes[w].plan(segs, next_id++, mtp, after, sig);
+        Step* s = fl[w].s = dense ? dpipes[w].plan(segs, next_id++, mtp, after, sig) : pipes[w].plan(segs, next_id++, mtp, after, sig);
         fl[w].segs = segs;
         fl[w].sig = sig;
         for (auto& g : *segs) {
@@ -3398,7 +3448,7 @@ int main(int argc, char** argv) {
         }
 
         if (fl[w].sig)
-            fl[w].sig->signal(A::DONE);
+            fl[w].sig->signal(dense ? dn::NL + 1 : A::DONE);
         fl[w].sig.reset();
         return w;
     };

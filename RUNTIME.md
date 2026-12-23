@@ -484,7 +484,7 @@ x 1024 in 16 steps (5.0 s alone):
 before the KV cache, the slots and the expert cache, whatever is loaded first, since the engine starts with both. The
 workspace holds an image of `image_max_mp` megapixels. `image_gpu` may be a GPU outside `gpus`: it is then one more
 device with a lane of its own, which runs nothing else. By default it is the fastest of the language model's, where
-the context and the slots are what gives way: the split follows the GPUs' speeds, not what is free on them.
+the context and the slots are what gives way (and of a model whose experts spill, layers: 6.1).
 
 **FLUX 3 Image Klein** (`model/flux-3-image-klein.h`, Diffusers' `transformer_flux3.py`), text to image: a transformer
 of width 3072, 5 blocks over the prompt's tokens, 5 over the image's (16 x 16 pixels a token), 28 over both, with a
@@ -883,12 +883,15 @@ loop:
   in a step in flight is skipped.
 - Chained chunks (`prefill_overlap`, default 3 in flight per prompt, 1: off): while a prompt chunk runs, the prompt's
   next one starts on an idle wave that no other sequence calls home (its own it takes), so one chunk's GPU work overlaps
-  another's CPU experts and the GPUs pipeline a single prompt: with two waves on two GPUs they alternate, and the second
-  GPU goes from one chunk to the next. The waves share the slot state, so the later step's slot-state work waits for
+  another's CPU experts and the GPUs pipeline a single prompt (the dense models' too, on several GPUs): with two waves
+  on two GPUs they alternate, and the second GPU goes from one chunk to the next. The waves share the slot state, so
+  the later step's slot-state work waits for
   the earlier one's per layer (its mixer; the n-gram conv; the MTP pass), through a `Chain` the earlier step signals,
   and its last job for the conductor to have committed the earlier step's tokens (sampling and `toks` see them in
   order). Positions count the tokens in flight (`ahead`); a segment carries the two tokens before it for the n-gram
   rows. No chunk follows one that ends at a cache point (its snapshot sees the state of exactly those tokens).
+  A dense model's chunk that samples nothing uploads its MTP rows ahead of its layers: after them the upload would wait
+  in the driver behind the next chunk's kernels.
   Output is bit-identical with and without. It shortens a long prompt's time to first token when the CPU workers
   have slack (a warm expert cache); a cold cache saturates the CPU and gains nothing.
 - Prompt waves (QFN): a wave homing a sequence with prompt tokens left, or running a chained chunk, hands its decoding
@@ -998,8 +1001,12 @@ with 1 GiB to spare on every GPU:
   12 a slot at least, counting the slots `slots` sets where it does. A GPU without room for that halves the context and
   the slots, down to 4K tokens.
 
-An automatic split that leaves a GPU short of what its layers need moves stage boundaries while that makes the model
-fit. A reconfiguration (6.4) sizes slots and pages again, for the context of the start.
+The automatic split divides the layers by the GPUs' speed: the geometric mean of a decode-sized (4 rows) and a prompt-sized
+(256) product in a startup benchmark. One that leaves a GPU short of what its layers need moves stage boundaries while that
+makes the model fit. Where experts spill to the CPU, boundaries then move while that lowers the slowest stage's time plus the
+share of the counted routings that miss (`xc.fill` without applying it), a layer whose routings all miss counting as `MISS`
+(4) layers of the slowest GPU: a fast GPU whose expert cache is small for its layers hands some on. A reconfiguration (6.4)
+sizes slots and pages again, for the context of the start.
 
 Under WDDM a process's free VRAM is its video
 memory budget less its usage: Windows keeps part of each GPU (about 1 GiB on a 24 GiB card) out of the budget, and

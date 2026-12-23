@@ -157,11 +157,24 @@ python tool\load.py --n 16                                        the same throu
   | `hybrid`, `expert_upload_rows 4` | 23.2, 6.6 s | 106.2, 3.2 s | 15.2, 12.1 s | 60.4, 7.9 s |
 
   A machine with a slow CPU and a fast bus may differ: measure prefill and decode separately.
-- **Layer split**: by default proportional to a startup GEMV benchmark (the slower stage sets the pace under load), with
+- **Layer split**: by default proportional to a startup benchmark, the geometric mean of a GEMV of 4 rows and a GEMM of 256
+  (the slower stage sets the pace, and GPUs differ more in prompt steps than in decoding), with
   GLM's three dense layers, which have no experts, as 0.6 of a layer each (their GPU time at 64 streams in four waves on
-  four RTX PRO 6000s).
-  `split` overrides it; `trace.py steps` shows each GPU's busy time per step. The automatic split moves layers only
-  where the model would not fit otherwise (RUNTIME.md 6.1). It is a per-model setting (RUNTIME.md 10): the best split
+  four RTX PRO 6000s). Measured on a 4090 + 3090 with a 5950X (`bench --gen 128 --preload wait --kv-dram-mib 0 --vision 0`: one
+  stream after an 8K prompt; eight after 256 tokens each):
+
+  | | first 3090 layer | routings resident | 8K prompt, s | 8 streams, tok/s |
+  |---|---|---|---|---|
+  | Flash Next Q3 | 27 | 84.5% | 8.0 | 218 |
+  | | 24 (auto) | 86.8% | 7.3 | 210 |
+  | | 20 | 86.6% | 7.9 | 187 |
+  | | 16 | 81.3% | 10.3 | 145 |
+  | 35B Q4 | 23 | 100% | 1.08 | 618 |
+  | | 26 (auto) | 100% | 0.79 | 718 |
+
+  Where experts spill the prompt's time follows the misses, and under load the slower GPU's layers count as well.
+  `split` overrides it; `trace.py steps` shows each GPU's busy time per step. The automatic split moves layers
+  where the model would not fit otherwise and toward the GPUs' expert caches where experts spill (RUNTIME.md 6.1). It is a per-model setting (RUNTIME.md 10): the best split
   follows the model's layers and, for QFN, its expert cache. Sweep it at 1 and 16 streams, and pin it per model for
   repeatable runs (the automatic one can move by a layer or two between starts).
 - **Waves**: two per GPU when CPU legs leave gaps, one otherwise. QFN decides while it runs with `waves` 0 (RUNTIME.md 5): its
@@ -468,7 +481,7 @@ python tool\load.py --n 16                                        the same throu
   off the Q4's. The dense models' matrices leave them less to gain: at 16K the 27B Q2 on the 4090 took 6.65 s instead of
   7.21, the 9B Q4 on the 3090 4.71 instead of 4.94. Muse Glimmer's Q4, three layers in four within a window of 2048
   (`bench --streams 1 --gen 8 --context 32768`): 1.39 s at 4K and 5.75 s at 16K on the 4090, 3.37 and 14.10 s on the
-  3090. With every core busy elsewhere (a `llama-quantize`) the 4090 took 2.07 and 7.78 s.
+  3090; 16K on both (`--split 36`) 4.27 s, and 8.07 with `--prefill-overlap 1`. With every core busy elsewhere (a `llama-quantize`) the 4090 took 2.07 and 7.78 s.
 - **Prefill beside decoding streams**: decoding work goes first in the CPU pool, prompts get waves of their own
   (RUNTIME.md 4, 5) and a GPU keeps at most `prefill_kernels` of a prompt's kernels in flight, so a long prompt does
   not set every stream's pace. With most experts resident the GPU is what they share: QFN Q2 on a 4090 + 3090, 20
@@ -606,5 +619,5 @@ Stats, every 250 ms (UI status panel, `#stats` in traces):
 | `active`, `queued`, `slots` | sequences running, waiting, and the slot count |
 | `drafts_s`, `mtp_accept` | MTP drafts per second and % kept |
 
-The startup log reports the GEMV benchmark and the split it implies, expert residency and hit share, load and
+The startup log reports the speed benchmark and the split it implies, expert residency and hit share, load and
 upload rates, KV pages and graph preparation.

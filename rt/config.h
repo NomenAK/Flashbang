@@ -72,8 +72,9 @@ struct Config {
             "the order split and the timeline's rows follow, while per-GPU lists stay by GPU number (-1: the last GPU)");
         add("split", "0", "restart", "Hardware", "list", "",
             "the first layer of each GPU after the first (head_gpu last), e.g. 24 for two GPUs, 12,24,36 for four (0: in "
-            "proportion to a startup GEMV benchmark, the last GPU's share less the output head, a layer without experts as 0.6 of one; "
-            "DSF at the layers where a stage may start)");
+            "proportion to a startup benchmark, decode- and prompt-sized, the last GPU's share less the output head, a layer without experts as "
+            "0.6 of one; where experts spill to the CPU, moved to where the GPUs' expert caches serve more of the routings; DSF at the "
+            "layers where a stage may start)");
         add("vram_limit_mib", "", "drain", "Hardware", "list", "",
             "VRAM arena budget per GPU, MiB (0 or empty: available VRAM); experts shrink to fit, graphs and driver allocations use extra "
             "headroom");

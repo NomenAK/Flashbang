@@ -4,6 +4,20 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [Unreleased]
+
+### Changed
+
+- **The dense models (Muse Glimmer 1.5, Qwen3.8 27B, Qwen3.5 9B) read long prompts up to twice as fast on several GPUs**: a
+  prompt's chunks now follow each other over the GPUs (`prefill_overlap`), which took turns before. On a 4090 and a 3090
+  an 8K-token prompt's first token comes after 2.2 s instead of 4.0 (Glimmer Q4) and 2.3 s instead of 4.3 (the 27B Q4),
+  a 16K-token prompt's after 2.4 s instead of 3.4 (the 9B Q4).
+- **The automatic layer split** weighs the GPUs' speed in prompt steps beside decoding, and where experts spill to the
+  CPU moves layers toward the GPUs whose expert caches serve more of the routings. On a 4090 and a 3090 the 35B Q4 reads an
+  8K prompt in 0.79 s instead of 1.08 and decodes eight streams at 718 tokens a second instead of 618; Flash Next Q3
+  reads it in 7.3 s instead of 7.9. A fixed `split` stays as it is.
+- Prompt-sized matrix products read a column's weights once for all of its rows: up to 7% faster.
+
 ## [0.17.0] - 2026-12-20
 
 ### Changed

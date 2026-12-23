@@ -456,7 +456,7 @@ export function settings() {
     return [
       ["GPUs", "gpu", [
         ...gpuRows(),
-        ["split", "Layer split", split, "Which layers each GPU runs. Auto divides them by each GPU's speed in a short benchmark at startup, and moves some where a GPU's share would not fit. DeepSeek and Inkling split only where their layers allow.", multi],
+        ["split", "Layer split", split, "Which layers each GPU runs. Auto divides them by each GPU's speed in a short benchmark at startup, and moves some where a GPU's share would not fit or its expert cache would miss too often. DeepSeek and Inkling split only where their layers allow.", multi],
         ["residual_format", "Handoff between GPUs", formats, "The activations passed from one GPU to the next. 16-bit halves the PCIe traffic and is slightly less exact.", multi],
       ]],
       ["Context and KV cache", "streams", [

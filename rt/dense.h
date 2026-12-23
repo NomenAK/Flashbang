@@ -889,8 +889,9 @@ struct Pipe {
 
     Model& last() { return *stages.back(); }
 
-    // one step of this wave, as qfn::Pipe::plan's: one GPU job per layer; fmtp: run the MTP pass
-    Step* plan(shared_ptr<vector<Seg>> segs, uint32_t id, bool fmtp = false) {
+    // one step of this wave, as qfn::Pipe::plan's: one GPU job per layer; fmtp: run the MTP pass; after, sig: a prompt's chained
+    // chunks (qfn::Chain)
+    Step* plan(shared_ptr<vector<Seg>> segs, uint32_t id, bool fmtp = false, shared_ptr<qfn::Chain> after = {}, shared_ptr<qfn::Chain> sig = {}) {
         heap::Scope scope(heap::Scheduler);
         auto* s = new Step;
         s->id = id;
@@ -910,11 +911,11 @@ struct Pipe {
         M.n2 = M.nc = 0;
         for (int i = 0; i < M.nseg; i++) {
             Seg& g = sg[i];
-            const int n = (int)g.tok.size(), p0 = (int)g.sq->toks.size();
+            const int n = (int)g.tok.size(), p0 = (int)(g.sq->toks.size() + g.sq->ahead.size());
             M.s0[i] = T;
             M.sn[i] = n;
             M.sslot[i] = g.sq->slot;
-            M.sbuf[i] = g.sq->sbuf;
+            M.sbuf[i] = after ? 0 : g.sq->sbuf;   // (a chained chunk: the one before ran the log's rows)
             M.ckpt[i] = g.draft >= 0 ? 0 : -1;   // with drafts: the state after its first token, the drafts' rows in the log
             for (int k = 0; k < n; k++) {
                 M.pos[T + k] = p0 + k;
@@ -945,6 +946,35 @@ struct Pipe {
         s->tokens = T;
         s->result = nsample;
         const int nlog = M.nlog;
+
+        // a chained step: the waits and signals (qfn::Chain)
+        auto chained = [&](Job* j, int i) {
+            if (after)
+                after->after(i, j);
+            if (sig) {
+                Job* t = add_job(s, stages[0]->cpu, K_ROUTE, i < NL ? i : -1);
+                t->prep = [sig, i](Job& t) {
+                    t.items = 0;
+                    sig->signal(i);
+                };
+
+                edge(j, t);
+            }
+        };
+
+        Job* gate = nullptr;   // after the earlier step is finished
+        if (after) {
+            gate = add_job(s, stages[0]->cpu, K_ROUTE, -1);
+            gate->prep = [](Job& j) { j.items = 0; };
+            after->after(NL + 1, gate);
+        }
+
+        // without an MTP pass the later step's waits for none
+        auto no_mtp = [&] {
+            if (sig)
+                sig->signal(NL);
+            return s;
+        };
 
         // job builders: a copy or GPU work on a stage's GPU
         auto copy = [&](Model& m, Copy what, int l, int dir, void* dst, const void* src, size_t n) {
@@ -1045,6 +1075,7 @@ struct Pipe {
             }
 
             edge(prev, lj);
+            chained(lj, l);
             prev = lj;
         }
 
@@ -1135,7 +1166,7 @@ struct Pipe {
             edge(hd, logits_d2h);
             df_seed(hd);
             if (!nsample)
-                return s;
+                return no_mtp();
 
             prev = logits_d2h;
         }
@@ -1175,10 +1206,13 @@ struct Pipe {
         };
 
         edge(prev, smp);
+        if (gate)
+            edge(gate, smp);
+
         if (h->df_on() && fmtp)
             Model::Df::draft_jobs(s, h, stages[0]->cpu, segs, NL + 2, smp, seed);
         if (!h->has_mtp || !fmtp)
-            return s;
+            return no_mtp();
 
         // the MTP pass, as qfn::Pipe::plan's: every row whose next token is known now, a draft per sampled segment;
         // with depth > 1 the chain's levels, a row per draft row each, one position further on
@@ -1264,7 +1298,8 @@ struct Pipe {
             h->mtp_drafts = nf;
         };
 
-        edge(smp, mtp_in);
+        if (nsample)   // (else its rows are known: up before the layers, not behind the next chunk's)
+            edge(smp, mtp_in);
         Job* mtp_up = add_job(s, h->g, K_COPY, -1, 1);   // meta, rows and embeddings (sizes bound by the step's rows)
         mtp_up->what = C_MTP;
         mtp_up->gpu = [h, Tm0](Job&, void* q) {
@@ -1283,6 +1318,9 @@ struct Pipe {
         });
 
         edge(mtp_up, mtp_run);
+        if (!nsample)
+            edge(prev, mtp_run);
+        chained(mtp_run, NL);
         Job* drafts = add_job(s, h->g, K_COPY, -1, 2);
         drafts->what = C_DRAFTS;
         drafts->gpu = [h](Job&, void* q) {

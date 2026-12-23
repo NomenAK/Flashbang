@@ -1288,8 +1288,8 @@ template <int T, bool GR = false, int BMT = BM> __global__ void __launch_bounds_
     float *sAf = (float*)(sB + BN * LDS), *sWs = sAf + 2 * (S::FA + S::FM), *sWm = sWs + BN * BK / FS;
     int* sWi = (int*)(sWm + (F::MIN ? BN * BK / G : 0));
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
-    const int n0 = blockIdx.x * BN, nc = K / 32;
-    int m0 = blockIdx.y * BMT;
+    const int n0 = (GR ? blockIdx.x : blockIdx.y) * BN, nc = K / 32;   // not grouped: a column's row tiles in a row, its weights read once
+    int m0 = (GR ? 0 : blockIdx.x) * BMT;
     int rb = 0;   // grouped: the group's first position
     if (GR) {
         if ((int)blockIdx.z >= *gp.n)
@@ -2371,7 +2371,7 @@ template <int T, int BMT> static void mma(const uint8_t* W, size_t ldw, CuAct a,
         }
     }
 
-    cu_launch(k_mma<T, false, BMT>, dim3(N / BN, (M + BMT - 1) / BMT, ks), NT, Stage<T, BMT>::SMEM, cu_default_stream, W, ldw, a,
+    cu_launch(k_mma<T, false, BMT>, dim3((M + BMT - 1) / BMT, N / BN, ks), NT, Stage<T, BMT>::SMEM, cu_default_stream, W, ldw, a,
               ks > 1 ? g_ws[dev] : C, M, N, K, Groups{});
     if (ks > 1)
         cu_launch(k_ksum, (M * N / 4 + 255) / 256, 256, 0, cu_default_stream, g_ws[dev], C, (size_t)M * N, ks);

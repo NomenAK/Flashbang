@@ -159,8 +159,8 @@ struct Sampling {
 // (its tokens are then in toks)
 struct Chain {
     std::mutex mu;
-    bool done[64] = {};   // (any model's layers + 3)
-    Job* wait[64] = {};
+    bool done[96] = {};   // (any model's layers + 3)
+    Job* wait[96] = {};
 
     void signal(int i) {
         Job* j;

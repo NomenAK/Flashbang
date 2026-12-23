@@ -53,7 +53,8 @@ it). W must be 16-byte aligned with 16 bytes of readable tail padding.
   serves every matrix with the same input.
 - **GEMM** (`k_mma`, M > 8): 128 x 128 x 128 tiles (or 32 x 128 x 128: `CU_MMA32`; `cu_mma_grouped`'s 16, 32 and 64), 8 warps
   of 64 x 32 (16 x 32), `mma.sync` int8 (m16n8k32 / m16n8k16),
-  `ldmatrix`. Raw W blocks are staged in shared memory with `cp.async`, prefetched under the previous step's MMA (A
+  `ldmatrix`. A column's row tiles launch one after another, so its weights come from DRAM once and then from L2.
+  Raw W blocks are staged in shared memory with `cp.async`, prefetched under the previous step's MMA (A
   double buffered), and decoded there. int32 sums run over each span of one float scale, adding integer sub-scales
   with one IMAD per group; one fp32 multiply-add per output and span. Formats with a float scale per 32 elements
   pay that per 32, which is what limits them. With too few output tiles to fill the GPU, K is split over blocks
