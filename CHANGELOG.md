@@ -4,7 +4,7 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
-## [Unreleased]
+## [0.17.1] - 2026-12-23
 
 ### Changed
 
