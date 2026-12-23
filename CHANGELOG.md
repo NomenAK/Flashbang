@@ -4,6 +4,14 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [0.17.2] - 2026-12-23
+
+### Fixed
+
+- Muse Glimmer 1.5's prompts no longer open with today's date, which its chat template puts in the system message: it
+  changed every prompt's first tokens at midnight, so nothing cached the day before was reused. A client that wants the
+  date there passes `chat_template_kwargs: {"current_date": "2026-12-23"}`.
+
 ## [0.17.1] - 2026-12-23
 
 ### Changed

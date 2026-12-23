@@ -97,12 +97,11 @@ impl Tokens {
         } else {
             crate::vision::Kind::Qwen
         };
-        // Glimmer's template reads two of Hugging Face's globals: bos_token (it starts the prompt) and strftime_now
-        // (today's date in its system message)
+        // Glimmer's template starts the prompt with Hugging Face's global bos_token. It also asks for strftime_now, left
+        // undefined: it would put today's date atop every prompt, and no cached prefix would outlive midnight
         if kind == crate::vision::Kind::Glimmer {
             let bos = generation["bos_token_id"].as_u64().and_then(|id| tokenizer.id_to_token(id as u32));
             env.add_global("bos_token", bos.context("Missing BOS token")?);
-            env.add_function("strftime_now", |format: String| strftime_now(&format));
         }
         let vocab = tokenizer.get_vocab_size(true);
         let partial = (0..vocab as u32)
@@ -246,38 +245,6 @@ fn python_json(
         }
         None => format!("{open}{}{close}", pieces.join(item)),
     }
-}
-
-// Hugging Face's strftime_now: the local time, its %Y %m %d %H %M %S %b %a and %% (others as they are)
-pub fn strftime_now(format: &str) -> String {
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    unsafe {
-        let now = libc::time(std::ptr::null_mut());
-        #[cfg(windows)]
-        libc::localtime_s(&mut tm, &now);
-        #[cfg(not(windows))]
-        libc::localtime_r(&now, &mut tm);
-    }
-    let (months, days) = ("JanFebMarAprMayJunJulAugSepOctNovDec", "SunMonTueWedThuFriSat");
-    let mut out = String::new();
-    let mut chars = format.chars();
-    while let Some(c) = chars.next() {
-        let spec = if c == '%' { chars.next() } else { None };
-        match spec {
-            Some('Y') => out += &(tm.tm_year + 1900).to_string(),
-            Some('m') => out += &format!("{:02}", tm.tm_mon + 1),
-            Some('d') => out += &format!("{:02}", tm.tm_mday),
-            Some('H') => out += &format!("{:02}", tm.tm_hour),
-            Some('M') => out += &format!("{:02}", tm.tm_min),
-            Some('S') => out += &format!("{:02}", tm.tm_sec),
-            Some('b') => out += &months[tm.tm_mon as usize * 3..][..3],
-            Some('a') => out += &days[tm.tm_wday as usize * 3..][..3],
-            Some('%') => out.push('%'),
-            Some(s) => out.extend(['%', s]),
-            None => out.push(c),
-        }
-    }
-    out
 }
 
 // a template without Hugging Face's {% generation %} / {% endgeneration %} tags (they mark the assistant's text for

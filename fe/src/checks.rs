@@ -862,7 +862,7 @@ fn glimmer_streamed_arguments() {
 
 // Glimmer's chat template through minijinja against jinja2's renders (tool/glimmer_template.py, as Hugging Face's
 // apply_chat_template renders it): GLIMMER_TEMPLATE_DIR, a folder with its tokenizer.json, generation_config.json,
-// chat_template.jinja and the script's cases.json (its case without a current_date rendered with today's)
+// chat_template.jinja and the script's cases.json
 #[test]
 fn glimmer_template_matches_reference() {
     let Some(dir) = std::env::var_os("GLIMMER_TEMPLATE_DIR").map(std::path::PathBuf::from) else {
@@ -874,10 +874,7 @@ fn glimmer_template_matches_reference() {
     let cases: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("cases.json")).unwrap()).unwrap();
     for case in cases.as_array().unwrap() {
         let prompt = tokens.render(case["messages"].clone(), case["options"].as_object().unwrap().clone()).unwrap();
-        let mut want = case["prompt"].as_str().unwrap().to_owned();
-        if let Some(day) = case["today"].as_str() {
-            want = want.replace(&format!("Current date: {day}."), &format!("Current date: {}.", tokenizer::strftime_now("%Y-%m-%d")));
-        }
+        let want = case["prompt"].as_str().unwrap();
         let at = prompt.char_indices().zip(want.chars()).find(|((_, a), b)| a != b).map_or(prompt.len().min(want.len()), |((i, _), _)| i);
         assert!(prompt == want, "{}: differs at {at}: {:?} / {:?}", case["name"], &prompt[at..], &want[at.min(want.len())..]);
     }
@@ -934,6 +931,10 @@ fn glimmer_template_round_trip() {
                 assert!(!tokenizer::Tokens::opens_thinking(&prompt));
             }
         }
+        // no date unless the client gives one: it would change every prompt's first tokens at midnight
+        assert!(!chat(json!({"messages":[user]})).contains("Current date"));
+        let dated = chat(json!({"messages":[user],"chat_template_kwargs":{"current_date":"2026-12-18"}}));
+        assert!(dated.contains("Current date: 2026-12-18."), "{dated}");
         // an image is one pad (expanded by the chat handler to its grid, between <|image_start|> and <|image_end|>)
         let picture = json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}},{"type":"text","text":"What is it?"}]});
         let ids = tokens.encode(&chat(json!({"messages":[picture]}))).unwrap();

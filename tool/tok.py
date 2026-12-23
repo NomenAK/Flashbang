@@ -1,12 +1,10 @@
 # The model's tokenizer and chat template in Python, for development tools.
 #   Tok(<.flashbang.zip>): the package's assets; Tok(<manifest.txt>): tokenizer.json and generation_config.json in its
 #   folder, the template from <manifest name>.chat_template.jinja or chat_template.jinja there
-import datetime, json, re, zipfile
+import json, re, zipfile
 from pathlib import Path
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
-
-FIXED_NOW = datetime.datetime(2026, 12, 18)   # what templates' strftime_now() says
 
 
 def _raise(msg):
@@ -32,7 +30,6 @@ class Tok:
         template = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", template)
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])   # GLM's {% break %}
         env.globals["raise_exception"] = _raise
-        env.globals["strftime_now"] = lambda f: FIXED_NOW.strftime(f)   # (a fixed date: the same prompts every run)
         if "bos_token_id" in gen:   # (Glimmer's template opens with it)
             env.globals["bos_token"] = tk.id_to_token(gen["bos_token_id"])
         env.filters["tojson"] = lambda x, indent=None, separators=None, sort_keys=False: \

@@ -1,12 +1,12 @@
 # Muse Glimmer 1.5's chat template as Hugging Face's apply_chat_template renders it (jinja2's sandbox with trim_blocks
-# and lstrip_blocks, the {% generation %} extension, loop controls, tojson, raise_exception, strftime_now and the special
-# tokens), for the front end's check of its minijinja render (fe/src/checks.rs, glimmer_template_matches_reference):
+# and lstrip_blocks, the {% generation %} extension, loop controls, tojson, raise_exception and the special tokens; no
+# strftime_now, as in the front end), for the front end's check of its minijinja render (fe/src/checks.rs,
+# glimmer_template_matches_reference):
 #   python -I tool/glimmer_template.py <folder>
 # The folder holds the package's tokenizer.json, generation_config.json and chat_template.jinja; this writes cases.json
 # there: each conversation as the chat handler passes it (api::chat_options: arguments as objects), its template
-# options, and the prompt. Every case gives current_date but one, rendered today (its date in "today").
+# options, and the prompt. Every case gives current_date but one, whose prompt has no date.
 import json, sys
-from datetime import datetime
 from pathlib import Path
 import jinja2
 from jinja2 import nodes
@@ -38,7 +38,6 @@ folder = Path(sys.argv[1])
 env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[Generation, jinja2.ext.loopcontrols])
 env.filters["tojson"] = tojson
 env.globals["raise_exception"] = raise_exception
-env.globals["strftime_now"] = lambda f: datetime.now().strftime(f)
 template = env.from_string((folder / "chat_template.jinja").read_text(encoding="utf-8"))
 added = {t["id"]: t["content"] for t in json.loads((folder / "tokenizer.json").read_text(encoding="utf-8"))["added_tokens"]}
 bos = added[json.loads((folder / "generation_config.json").read_text())["bos_token_id"]]
@@ -101,18 +100,16 @@ cases = [
     ("users in a row", [USER, {"role": "user", "content": "And Lyon?"}], {}),
     ("no generation prompt", [USER, {"role": "assistant", "reasoning_content": "Easy.", "content": "Sunny."}],
      {"add_generation_prompt": False}),
-    ("today", [USER], {}),
+    ("no date", [USER], {}),
 ]
 
 out = []
 for name, messages, options in cases:
     options = {"add_generation_prompt": True, **options}
-    if name != "today":
+    if name != "no date":
         options["current_date"] = DATE
     kwargs = {"tools": None, "documents": None, **special, **options}
     case = {"name": name, "messages": messages, "options": options, "prompt": template.render(messages=messages, **kwargs)}
-    if name == "today":
-        case["today"] = datetime.now().strftime("%Y-%m-%d")
     out.append(case)
 (folder / "cases.json").write_text(json.dumps(out, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
 print(f"{len(out)} cases")
