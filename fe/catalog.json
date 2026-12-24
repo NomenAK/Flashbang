@@ -307,6 +307,36 @@
       "core": 19525890048,
       "source": "meta-models/Muse-Glimmer-1.5-30B-GGUF Muse-Glimmer-1.5-30B-INT4-Q4_K",
       "release": "Muse-Glimmer-1.5-30B"
+    },
+    {
+      "key": "hy-q2",
+      "file": "Hy4.1-Flash-Q2.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Hy4.1-Flash-Flashbang/resolve/3197c5c701e76d2686f466d16bacb15551a0bff2/Hy4.1-Flash-Q2.flashbang.zip",
+      "size": 132607224413,
+      "sha256": "5c93a361452cbfeaf9a66f8056b756b4ca5bf6c9e7ae267b296b835e43fd3c4f",
+      "core": 65241845652,
+      "source": "tencent/Hy4.1-flash-INT4 checkpoint, converted to Hy4.1-flash-Q2_K",
+      "release": "Hy4.1-flash-INT4"
+    },
+    {
+      "key": "hy-q3",
+      "file": "Hy4.1-Flash-Q3.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Hy4.1-Flash-Flashbang/resolve/e7b26fda09ae1dcbce48b1303b07f7e99879238b/Hy4.1-Flash-Q3.flashbang.zip",
+      "size": 145120946307,
+      "sha256": "e1691a56b8b4dd1408272dff9b315ce3ac18d99a6b1e0b08e1058c0bfa079cec",
+      "core": 77755551636,
+      "source": "tencent/Hy4.1-flash-INT4 checkpoint, converted to Hy4.1-flash-Q3_K",
+      "release": "Hy4.1-flash-INT4"
+    },
+    {
+      "key": "hy-q4",
+      "file": "Hy4.1-Flash-Q4.flashbang.zip",
+      "url": "https://huggingface.co/StuartRiffle/Hy4.1-Flash-Flashbang/resolve/9ea1451e00821203a9f03dafececa57fec6c8a95/Hy4.1-Flash-Q4.flashbang.zip",
+      "size": 161485003075,
+      "sha256": "1600fa00a787bb64f2428795abcb52903c4bdb55d54fc43788af6d9ef97c836e",
+      "core": 94119628692,
+      "source": "tencent/Hy4.1-flash-INT4 checkpoint, converted to Hy4.1-flash-Q4_0",
+      "release": "Hy4.1-flash-INT4"
     }
   ],
   "residual_views": [
@@ -392,6 +422,15 @@
       "source": ""
     },
     {
+      "key": "residual-view-hy-flux3k",
+      "file": "residual-view-hy-flux3k.bin",
+      "url": "https://huggingface.co/StuartRiffle/FLUX-3-Image-Klein-Flashbang/resolve/10beee0e5f50c708cd439035fcc6b14ac07b76c2/residual-view-hy-flux3k.bin",
+      "size": 161949732,
+      "sha256": "dbf3b079c86875dfc29a2b36f347eb5952c050e4bdb96d6e96148c7ebe2b8058",
+      "core": 161949732,
+      "source": ""
+    },
+    {
       "key": "residual-view-35b-moss",
       "file": "residual-view-35b-moss.bin",
       "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/4b26e7dcc5fbc391258d3179d588991299f297e5/residual-view-35b-moss.bin",
@@ -461,6 +500,15 @@
       "size": 54558732,
       "sha256": "d28c61f8d3fc01b5d00b9669ddf15c3c2337d07dfc2d6f3b953e9740aac738f0",
       "core": 54558732,
+      "source": ""
+    },
+    {
+      "key": "residual-view-hy-moss",
+      "file": "residual-view-hy-moss.bin",
+      "url": "https://huggingface.co/StuartRiffle/MOSS-Image-Flashbang/resolve/bed1925f2edd3b1e634173c8f5c366630027d0a6/residual-view-hy-moss.bin",
+      "size": 25198604,
+      "sha256": "549e37d296a51e21ac88db86f0e1936f76523c57bf50c103e63d40a8e2b4acd7",
+      "core": 25198604,
       "source": ""
     }
   ]

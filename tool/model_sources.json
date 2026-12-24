@@ -2719,11 +2719,13 @@
     "about": "Hy4.1 Flash's INT4 checkpoint (Tencent's own quantization), converted to GGUFs by tool/hy_pack.py",
     "imatrix": {
       "name": "Hy4.1-flash.imatrix.gguf",
+      "url": "https://huggingface.co/StuartRiffle/Hy4.1-Flash-Flashbang/resolve/92713952ee76265e8b5f24dad6402e494db7f8dc/Hy4.1-flash.imatrix.gguf",
       "sha256": "895697f57a67cd2cd1c54ef904d654c63d2cb03d586b5c8bf992f82fcabfa10f",
       "size": 809816000
     },
     "calibration": {
       "name": "hy41-calibration.txt",
+      "url": "https://huggingface.co/StuartRiffle/Hy4.1-Flash-Flashbang/resolve/92713952ee76265e8b5f24dad6402e494db7f8dc/hy41-calibration.txt",
       "sha256": "2275d1a93e6d7e03a0555fba89b1f4bb1c08968f04d8a8d539a9ed938ac73748",
       "size": 369413
     },

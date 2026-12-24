@@ -155,8 +155,7 @@ def hy_gguf(dest, recipe):
     out = ["--" + kind] if kind in ("engram", "dfly", "vision") else ["--quant", kind, "--out"]
     if kind in ("q2_K", "q3_K"):
         m = dest.parent / s["imatrix"]["name"]
-        if not matches(m, s["imatrix"]):
-            raise ValueError(f"{m} is not the pinned importance matrix")
+        download(s["imatrix"], m)
         out = ["--imatrix", str(m), *out]
     subprocess.run([sys.executable, "-I", str(HERE / "hy_pack.py"), "--src", str(ckpt), "--ggml", os.environ["FLASHBANG_GGML"],
                     *out, str(dest)], check=True)
