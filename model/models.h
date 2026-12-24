@@ -9,6 +9,7 @@
 #include "glm-5.3-flash.h"
 #include "mistral-5-nano.h"
 #include "muse-glimmer-1.5.h"
+#include "hy-4.1-flash.h"
 #include "flux-3-image-klein.h"
 #include "moss-image.h"
 #include <cstdio>
@@ -16,7 +17,7 @@
 
 inline constexpr const ModelInfo* kModels[] = {
     &qwen38_flash_next, &qwen4_35b, &qwen38_27b, &qwen35_9b, &deepseek41_flash, &inkling2_mini, &glm53_flash,
-    &mistral5_nano, &muse_glimmer15
+    &mistral5_nano, &muse_glimmer15, &hy41_flash
 };
 
 inline constexpr const ImageInfo* kImageModels[] = { &flux3_klein, &moss_image };

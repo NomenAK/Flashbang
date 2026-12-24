@@ -138,6 +138,8 @@ inline bool zipped(const string& path) {
 inline string model_part(const string& path, const string& part) {
     if (zipped(path))
         return path + "#" + part + ".manifest.txt";
+    if (path.ends_with(".gguf"))   // <name>-<part>.gguf beside <name>-00001-of-0000N.gguf
+        return path.substr(0, path.rfind("-00001-of-")) + "-" + part + ".gguf";
 
     const size_t q = path.rfind(".manifest.txt");
     return q == string::npos ? path + "-" + part : path.substr(0, q) + "-" + part + ".manifest.txt";

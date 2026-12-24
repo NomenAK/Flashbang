@@ -5,7 +5,7 @@
 # (model_sources.json "abliterations") name the published ones at pinned revisions; each is read from what its author
 # published: a LoRA of the directions, the edited matrices beside the stock ones, or the directions themselves.
 # tool/model_zip.py packs them.
-import hashlib, json, re, struct, urllib.request
+import hashlib, io, json, re, struct, urllib.request
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -207,7 +207,17 @@ def glimmer(src):   # a direction and a strength per writer of blocks 0 - 51, as
     return out
 
 
-READERS = {"qfn": qfn, "35b": q35b, "27b": q27b, "9b": q9b, "glm": glm, "ink": ink, "dsf": dsf, "m5n": m5n, "glimmer": glimmer}
+def hy(src):   # Hy4.1 Flash: mrfakename's edit of Hy4 Flash, a direction and a strength per writer and layer (its npz)
+    z = np.load(io.BytesIO(get(src["edit"])))
+    q, out = z["Q"][:, 0], {}
+    for c, w in enumerate(("attn", "shexp", "ffn")):
+        for l in np.flatnonzero(z["scales"][:, c]):
+            v = z["G"][l, c] * q
+            out[f"blk.{l}.{w}.edit"] = (v / np.linalg.norm(v) * np.sqrt(z["scales"][l, c]))[:, None]
+    return out
+
+
+READERS = {"qfn": qfn, "35b": q35b, "27b": q27b, "9b": q9b, "glm": glm, "ink": ink, "dsf": dsf, "m5n": m5n, "glimmer": glimmer, "hy": hy}
 
 
 def edits(model, folder):   # the model's edits: tensor -> its directions, [k][D] fp32; read once, then from folder

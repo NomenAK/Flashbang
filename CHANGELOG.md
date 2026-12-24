@@ -4,6 +4,20 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [0.18.0] - 2026-12-24
+
+### Added
+
+- **Hy4.1 Flash**, Tencent's 155B mixture-of-experts model (12B active) with 64B of n-gram tables, in Q2, Q3 and Q4 with
+  vision, its DFly drafter, thinking and tool calls, a refusal override and Residual view beside both image models. The
+  experts the GPUs can't hold run on the CPU, and the n-gram tables are read from the drive through a cache in RAM. On a
+  4090 and a 3090 with a Ryzen 9 5950X and 128 GB of RAM one stream writes code at 40 tokens a second with the Q2, 23 with the
+  Q3 and 20 with the Q4; a 4K-token prompt's first token comes after 10, 24 and 28 s.
+- Its Q4 is Tencent's own INT4 checkpoint. The Q3 and Q2 are Flashbang's, quantized further from it with an importance matrix:
+  the Q3 picks the Q4's top token 86% of the time, the Q2 79%, so prefer the Q3 where it fits and the Q2 for its speed. The
+  downloads are 161, 145 and 133 GB, 67 GB of each the n-gram tables. The license is the Tencent Hy License 1.0, with
+  additional commercial terms for large Model-as-a-Service businesses.
+
 ## [0.17.2] - 2026-12-23
 
 ### Fixed

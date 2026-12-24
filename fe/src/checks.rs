@@ -1169,3 +1169,157 @@ fn dsf_template_matches_reference() {
     assert_eq!(prompt, std::fs::read_to_string(dir.join("expected.txt")).unwrap());
     assert!(tokenizer::Tokens::opens_thinking(&prompt));
 }
+
+fn hy_tools() -> Value {
+    json!([{"type":"function","function":{"name":"read_file","parameters":{"properties":{"path":{"type":"string"},"lines":{"type":"integer"},"opts":{"type":"object"}}}}},
+           {"type":"function","function":{"name":"bash","parameters":{"properties":{"command":{"type":"string"}}}}},
+           {"type":"function","function":{"name":"list","parameters":{"properties":{}}}}])
+}
+
+#[test]
+fn hy_tool_calls_across_every_boundary() {
+    let tools = hy_tools();
+    let tools = tools.as_array().unwrap();
+    let args = |call: &Value| serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap();
+    let new = || text::ToolText::new(tools.clone(), vision::Kind::Hy);
+    // as the template writes them, and with newlines between the tags; a value may hold GLM's tags, or its own end tag
+    let texts = [
+        "Let me look.<tool_calls:opensource><tool_call:opensource>read_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>src/a b.py</arg_value:opensource><arg_key:opensource>lines</arg_key:opensource><arg_value:opensource>12</arg_value:opensource><arg_key:opensource>opts</arg_key:opensource><arg_value:opensource>{\"deep\": [1, true]}</arg_value:opensource></tool_call:opensource><tool_call:opensource>bash<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>echo \"</arg_value></arg_value:opensource> <tool_call>\" </arg_value:opensource></tool_call:opensource><tool_call:opensource>list</tool_call:opensource></tool_calls:opensource>",
+        "Let me look.<tool_calls:opensource>\n<tool_call:opensource>read_file\n<arg_key:opensource>path</arg_key:opensource>\n<arg_value:opensource>src/a b.py</arg_value:opensource>\n<arg_key:opensource>lines</arg_key:opensource>\n<arg_value:opensource>12</arg_value:opensource>\n<arg_key:opensource>opts</arg_key:opensource>\n<arg_value:opensource>{\"deep\": [1, true]}</arg_value:opensource>\n</tool_call:opensource>\n<tool_call:opensource>bash\n<arg_key:opensource>command</arg_key:opensource>\n<arg_value:opensource>echo \"</arg_value></arg_value:opensource> <tool_call>\" </arg_value:opensource>\n</tool_call:opensource>\n<tool_call:opensource>list\n</tool_call:opensource>\n</tool_calls:opensource>",
+    ];
+    for text in texts {
+        for split in text.char_indices().map(|(i, _)| i) {
+            let mut parser = new();
+            let (a, _) = parser.push(&text[..split], false).unwrap();
+            let (b, _) = parser.push(&text[split..], true).unwrap();
+            assert_eq!(a + &b, "Let me look.", "{split}");
+            assert_eq!(parser.calls.len(), 3);
+            assert_eq!(args(&parser.calls[0]), json!({"path":"src/a b.py","lines":12,"opts":{"deep":[1,true]}}));
+            assert_eq!(args(&parser.calls[1]), json!({"command":"echo \"</arg_value></arg_value:opensource> <tool_call>\" "}));
+            assert_eq!(parser.calls[2]["function"], json!({"name":"list","arguments":"{}"}));
+        }
+        // a character at a time: the deltas add up to the calls
+        let mut parser = new();
+        let (mut content, mut streamed) = (String::new(), vec![String::new(); 3]);
+        for c in text.chars() {
+            let (text, deltas) = parser.push(&c.to_string(), false).unwrap();
+            content += &text;
+            for d in deltas {
+                streamed[d["index"].as_u64().unwrap() as usize] += d["function"]["arguments"].as_str().unwrap();
+            }
+        }
+        parser.finish("", false).unwrap();
+        assert_eq!(content, "Let me look.");
+        for (call, streamed) in parser.calls.iter().zip(streamed) {
+            assert_eq!(call["function"]["arguments"], json!(streamed));
+        }
+    }
+    // without tools the tags are text; an unknown tool, a call that never ends and a value that is not its type's JSON fail
+    let mut parser = text::ToolText::new(Vec::new(), vision::Kind::Hy);
+    assert_eq!(parser.push(texts[0], true).unwrap().0, texts[0]);
+    assert_eq!(new().push("<tool_calls:opensource><tool_call:opensource>shot</tool_call:opensource>", false).unwrap_err().message, "Model emitted an unknown tool: shot");
+    assert!(new().push("<tool_calls:opensource><tool_call:opensource>bash<arg_key:opensource>command</arg_key:opensource>", true).is_err());
+    assert!(new().push("<tool_call:opensource>read_file<arg_key:opensource>lines</arg_key:opensource><arg_value:opensource>twelve</arg_value:opensource></tool_call:opensource>", true).is_err());
+    // cut by the output limit inside a call: its arguments so far
+    let mut parser = new();
+    parser.finish("<tool_calls:opensource><tool_call:opensource>bash<arg_key:opensource>command</arg_key:opensource><arg_value:opensource>echo hi</arg_va", true).unwrap();
+    assert_eq!(parser.calls[0]["function"]["arguments"], r#"{"command":"echo hi"#);
+}
+
+// Hy4.1's chat template through minijinja against jinja2's renders (tool/hy_template.py), then its tokens, efforts, cache
+// point, image pad, and its turn read back through the parser, also one its budget closed: HY_TEMPLATE_DIR, a folder with
+// its tokenizer.json, generation_config.json, chat_template.jinja and the script's cases.json
+#[test]
+fn hy_template_matches_reference() {
+    let Some(dir) = std::env::var_os("HY_TEMPLATE_DIR").map(std::path::PathBuf::from) else {
+        eprintln!("HY_TEMPLATE_DIR not set");
+        return;
+    };
+    let tokens = std::sync::Arc::new(tokenizer::Tokens::load(&dir.join("x.manifest.txt")).unwrap());
+    assert_eq!(tokens.kind, vision::Kind::Hy);
+    let cases: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("cases.json")).unwrap()).unwrap();
+    for case in cases.as_array().unwrap() {
+        let prompt = tokens.render(case["messages"].clone(), case["options"].as_object().unwrap().clone());
+        let Some(want) = case["prompt"].as_str() else {
+            assert!(prompt.is_err(), "{}: renders", case["name"]);
+            continue;
+        };
+        let prompt = prompt.unwrap();
+        let at = prompt.char_indices().zip(want.chars()).find(|((_, a), b)| a != b).map_or(prompt.len().min(want.len()), |((i, _), _)| i);
+        assert!(prompt == want, "{}: differs at {at}: {:?} / {:?}", case["name"], &prompt[at..], &want[at.min(want.len())..]);
+    }
+
+    let id = |t| tokens.tokenizer.token_to_id(t).unwrap();
+    assert_eq!(tokens.eos.iter().copied().collect::<Vec<_>>(), [120025]);
+    assert_eq!(id("<｜hy_image▁pad:opensource｜>"), vision::HY_IMAGE);
+    let user = json!({"role":"user","content":"Weather in Paris?"});
+    let chat = |req: Value| {
+        let options = api::chat_options(&req, tokens.kind).unwrap();
+        tokens.render(options.messages, options.template).unwrap()
+    };
+    for effort in [Value::Null, json!("none"), json!("minimal"), json!("low"), json!("medium"), json!("high"), json!("xhigh"), json!("max")] {
+        for thinking in [None, Some(true), Some(false)] {
+            let mut req = json!({"messages":[user],"reasoning_effort":effort});
+            if let Some(t) = thinking {
+                req["enable_thinking"] = json!(t);
+            }
+            let off = match effort.as_str() {
+                None => thinking == Some(false),
+                Some(e) => e == "none" || e == "minimal",
+            };
+            let prompt = chat(req);
+            assert!(prompt.contains(if off { "reasoning_effort:no_think" } else { "reasoning_effort:high" }), "{prompt}");
+            assert!(prompt.ends_with(if off { "<think:opensource></think:opensource>" } else { "<think:opensource>" }), "{prompt}");
+            assert_eq!(tokenizer::Tokens::opens_thinking(&prompt), !off);
+        }
+    }
+    // a call without arguments, however a client writes that
+    for args in [json!({}), json!("{}"), json!(""), Value::Null] {
+        let turn = json!({"role":"assistant","content":"","tool_calls":[{"id":"a","type":"function","function":{"name":"list","arguments":args}}]});
+        let prompt = chat(json!({"messages":[user, turn, {"role":"tool","tool_call_id":"a","content":"x"}],"tools":hy_tools()}));
+        assert!(prompt.contains("<tool_call:opensource>list</tool_call:opensource></tool_calls:opensource>"), "{prompt}");
+    }
+    // the cache point: the generation prompt's start token
+    let long = json!({"role":"user","content":"Remember this. ".repeat(300)});
+    let ids = tokens.encode(&chat(json!({"messages":[long]}))).unwrap();
+    let keep = tokens.chat_keeps(&ids);
+    assert_eq!(ids[keep[0] as usize..], tokens.encode("<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>").unwrap());
+    // an image is one pad, between its start and end tokens
+    let picture = json!({"role":"user","content":[{"type":"image_url","image_url":{"url":"data:,"}},{"type":"text","text":"What is it?"}]});
+    let ids = tokens.encode(&chat(json!({"messages":[picture]}))).unwrap();
+    let at = ids.iter().position(|&n| n == vision::HY_IMAGE).unwrap();
+    assert_eq!((ids[at - 1], ids[at + 1]), (120118, 120119));
+    assert_eq!(ids.iter().filter(|&&n| n == vision::HY_IMAGE).count(), 1);
+    // a turn as the template writes it, and one its budget closed, token by token
+    let tools = hy_tools();
+    let options = json!({"tools":tools,"add_generation_prompt":false}).as_object().unwrap().clone();
+    let prompt = tokens.render(json!([user]), json!({"tools":tools}).as_object().unwrap().clone()).unwrap();
+    let close = api::thinking_close(true, tokens.kind);
+    assert_eq!(tokens.encode(&close).unwrap().last(), Some(&id("</think:opensource>")));
+    let calls = [json!({"path":"é.py","lines":3,"opts":{"t":"°C"}}), json!({"command":"echo 🛠️\n"})];
+    for content in ["Checking.", ""] {
+        let turn = json!({"role":"assistant","reasoning_content":"Paris.","content":content,"tool_calls":[
+            {"id":"a","type":"function","function":{"name":"read_file","arguments":calls[0]}},
+            {"id":"b","type":"function","function":{"name":"bash","arguments":calls[1]}}]});
+        let history = tokens.render(json!([user, turn]), options.clone()).unwrap();
+        let reply = history.strip_prefix(&prompt).unwrap().strip_suffix("<｜hy_end:opensource｜>").unwrap();
+        for (text, want) in [(reply.to_owned(), content), (format!("Hmm.{close}Checking."), "Checking.")] {
+            let mut detok = text::Detokenizer::new(tokens.clone(), true);
+            let mut parser = text::ToolText::new(tools.as_array().unwrap().clone(), tokens.kind);
+            for token in tokens.encode(&text).unwrap() {
+                let piece = detok.decode(token);
+                let (_, c) = detok.route(&piece, false);
+                parser.push(&c, false).unwrap();
+            }
+            let tail = detok.flush();
+            let (_, c) = detok.route(&tail, true);
+            parser.finish(&c, false).unwrap();
+            assert_eq!(detok.reasoning, text[..text.find("</think:opensource>").unwrap()]);
+            assert_eq!(parser.content, want);
+            assert_eq!(parser.calls.len(), if text == reply { 2 } else { 0 });
+            for (call, want) in parser.calls.iter().zip(&calls) {
+                assert_eq!(&serde_json::from_str::<Value>(call["function"]["arguments"].as_str().unwrap()).unwrap(), want);
+            }
+        }
+    }
+}

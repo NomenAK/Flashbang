@@ -143,7 +143,7 @@ struct Model {
     shared_ptr<Zip> zip;
 
     // a GGUF in place (for development, before packaging): its shards (<name>-00001-of-0000N.gguf .. beside the first),
-    // their tensors at their offsets, the numeric metadata as hyperparameters. No MTP, vision or assets
+    // their tensors at their offsets, the numeric metadata as hyperparameters. Its parts are GGUFs beside it (model_part); no assets
     bool load_gguf(const string& first, bool direct) {
         static const char* names[] = { "f32",    "f16",   "q4_0",    "q4_1",    nullptr, nullptr, "q5_0",   "q5_1",  "q8_0",   "q8_1",
                                        "q2_K",   "q3_K",  "q4_K",    "q5_K",    "q6_K",  "q8_K",  "iq2_xxs", "iq2_xs", "iq3_xxs", "iq1_s",

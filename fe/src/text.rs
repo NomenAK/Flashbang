@@ -310,9 +310,10 @@ impl Detokenizer {
             routed
         } else if self.thinking {
             self.tail.push_str(text);
-            if let Some(at) = self.tail.find("</think>") {
+            let end = self.tokens.kind.think_end();
+            if let Some(at) = self.tail.find(end) {
                 let reasoning = self.tail[..at].to_owned();
-                let content = self.tail[at + 8..].trim_start_matches('\n').to_owned();
+                let content = self.tail[at + end.len()..].trim_start_matches('\n').to_owned();
                 self.tail.clear();
                 self.thinking = false;
                 self.after_think = content.is_empty();
@@ -321,7 +322,7 @@ impl Detokenizer {
                 let hold = if final_piece {
                     0
                 } else {
-                    suffix_overlap(&self.tail, "</think>")
+                    suffix_overlap(&self.tail, end)
                 };
                 let pending = self.tail.split_off(self.tail.len() - hold);
                 (std::mem::replace(&mut self.tail, pending), String::new())
@@ -352,6 +353,7 @@ pub struct ToolText {
     // DeepSeek's DSML: a <｜DSML｜ calls> block of invokes, each call's arguments streamed as they come;
     // Inkling's JSON blocks (Blocks::route); Mistral's [TOOL_CALLS] calls (in_block: in one); Glimmer's messages to a
     // tool (Recipients::route; in_block: in one)
+    // GLM's and Hy's calls: Tags (in_block: in Hy's <tool_calls>)
     kind: Kind,
     in_block: bool,
 }
@@ -396,29 +398,52 @@ fn dsml_param(text: &str) -> Option<(&str, Option<bool>, &str, Option<&str>)> {
 
 // GLM's calls (its chat template), <tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>...</tool_call>:
 // a string value as it is, others as JSON
-const GLM_KEY: &str = "<arg_key>";
-const GLM_KEY_END: &str = "</arg_key>";
-const GLM_VALUE: &str = "<arg_value>";
-const GLM_VALUE_END: &str = "</arg_value>";
+struct Tags {
+    call: &'static str,
+    call_end: &'static str,
+    key: &'static str,
+    key_end: &'static str,
+    value: &'static str,
+    value_end: &'static str,
+}
+const GLM: Tags = Tags {
+    call: "<tool_call>",
+    call_end: "</tool_call>",
+    key: "<arg_key>",
+    key_end: "</arg_key>",
+    value: "<arg_value>",
+    value_end: "</arg_value>",
+};
+// Hy's, the same in a block of its own, HY_CALLS ... HY_CALLS_END
+const HY: Tags = Tags {
+    call: "<tool_call:opensource>",
+    call_end: "</tool_call:opensource>",
+    key: "<arg_key:opensource>",
+    key_end: "</arg_key:opensource>",
+    value: "<arg_value:opensource>",
+    value_end: "</arg_value:opensource>",
+};
+const HY_CALLS: &str = "<tool_calls:opensource>";
+const HY_CALLS_END: &str = "</tool_calls:opensource>";
 
-// a GLM call, between <tool_call> and </tool_call>: its name and its arguments' keys and values as written (a value
-// ends at the </arg_value> that the next <arg_key> or the call's end follows); None if it is not one
-fn glm_call(body: &str) -> Option<(&str, Vec<(&str, &str)>)> {
-    let at = body.find(GLM_KEY).unwrap_or(body.len());
+// a call of GLM's or Hy's, between its call tags: its name and its arguments' keys and values as written (a value
+// ends at the end tag that the next key or the call's end follows); None if it is not one
+fn glm_call<'a>(body: &'a str, tags: &Tags) -> Option<(&'a str, Vec<(&'a str, &'a str)>)> {
+    let at = body.find(tags.key).unwrap_or(body.len());
     let name = body[..at].trim();
     if name.is_empty() || name.contains('<') {
         return None;
     }
     let (mut rest, mut args) = (&body[at..], Vec::new());
     while !rest.trim().is_empty() {
-        let (key, value) = rest.trim_start().strip_prefix(GLM_KEY)?.split_once(GLM_KEY_END)?;
-        let value = value.trim_start().strip_prefix(GLM_VALUE)?;
-        let end = value.match_indices(GLM_VALUE_END).map(|(i, _)| i).find(|i| {
-            let next = value[i + GLM_VALUE_END.len()..].trim_start();
-            next.is_empty() || next.starts_with(GLM_KEY)
+        let (key, value) = rest.trim_start().strip_prefix(tags.key)?.split_once(tags.key_end)?;
+        let value = value.trim_start().strip_prefix(tags.value)?;
+        let end = value.match_indices(tags.value_end).map(|(i, _)| i).find(|i| {
+            let next = value[i + tags.value_end.len()..].trim_start();
+            next.is_empty() || next.starts_with(tags.key)
         })?;
         args.push((key.trim(), &value[..end]));
-        rest = &value[end + GLM_VALUE_END.len()..];
+        rest = &value[end + tags.value_end.len()..];
     }
     Some((name, args))
 }
@@ -866,10 +891,34 @@ impl ToolText {
         Some((name.to_owned(), args))
     }
 
+    fn keyed(&self) -> bool {
+        self.kind == Kind::Glm || self.kind == Kind::Hy
+    }
+
+    fn tags(&self) -> &'static Tags {
+        if self.kind == Kind::Hy { &HY } else { &GLM }
+    }
+
+    // text outside the calls: Hy's without its block's tags and the whitespace in it (in_block: in one)
+    fn outside(&mut self, mut text: &str) -> String {
+        if self.kind != Kind::Hy {
+            return text.to_owned();
+        }
+        let mut out = String::new();
+        loop {
+            let next = text.split_once(if self.in_block { HY_CALLS_END } else { HY_CALLS });
+            let part = next.map_or(text, |(part, _)| part);
+            out.push_str(if self.in_block { part.trim() } else { part });
+            let Some((_, rest)) = next else { return out };
+            self.in_block = !self.in_block;
+            text = rest;
+        }
+    }
+
     fn parse(&self, body: &str) -> Result<Value> {
         let invalid = || ApiError::model("Model emitted an invalid tool call");
-        let (name, args) = if self.kind == Kind::Glm {
-            let (name, values) = glm_call(body).ok_or_else(invalid)?;
+        let (name, args) = if self.keyed() {
+            let (name, values) = glm_call(body, self.tags()).ok_or_else(invalid)?;
             let schema = self
                 .tools
                 .iter()
@@ -948,15 +997,14 @@ impl ToolText {
     }
 
     pub fn push(&mut self, text: &str, final_piece: bool) -> Result<(String, Vec<Value>)> {
-        const START: &str = "<tool_call>";
-        const END: &str = "</tool_call>";
+        let (start_tag, end_tag) = (self.tags().call, self.tags().call_end);
         self.pending.push_str(text);
         match self.kind {
             Kind::DeepSeek => return self.push_dsml(final_piece),
             Kind::Inkling => return self.push_inkling(final_piece),
             Kind::Mistral => return self.push_mistral(final_piece),
             Kind::Glimmer => return self.push_glimmer(final_piece),
-            Kind::Qwen | Kind::Qwen4 | Kind::Glm => {}
+            Kind::Qwen | Kind::Qwen4 | Kind::Glm | Kind::Hy => {}
         }
         let mut content = String::new();
         let mut calls = Vec::new();
@@ -964,27 +1012,30 @@ impl ToolText {
             let start = if self.tools.is_empty() {
                 None
             } else {
-                self.pending.find(START)
+                self.pending.find(start_tag)
             };
             let Some(start) = start else {
                 let hold = if final_piece || self.tools.is_empty() {
                     0
+                } else if self.kind == Kind::Hy {
+                    [HY_CALLS, HY_CALLS_END, start_tag].iter().map(|t| suffix_overlap(&self.pending, t)).max().unwrap()
                 } else {
-                    suffix_overlap(&self.pending, START)
+                    suffix_overlap(&self.pending, start_tag)
                 };
                 let tail = self.pending.split_off(self.pending.len() - hold);
-                content.push_str(&std::mem::replace(&mut self.pending, tail));
+                let text = std::mem::replace(&mut self.pending, tail);
+                content.push_str(&if self.tools.is_empty() { text } else { self.outside(&text) });
                 break;
             };
-            content.push_str(&self.pending[..start]);
-            self.pending.drain(..start);
+            let before = self.pending.drain(..start).collect::<String>();
+            content.push_str(&self.outside(&before));
             let end = self
                 .pending
-                .match_indices(END)
+                .match_indices(end_tag)
                 .find(|(at, _)| {
-                    let body = &self.pending[START.len()..*at];
-                    if self.kind == Kind::Glm {
-                        glm_call(body).is_some()
+                    let body = &self.pending[start_tag.len()..*at];
+                    if self.keyed() {
+                        glm_call(body, self.tags()).is_some()
                     } else if body.trim_start().starts_with('{') {
                         serde_json::from_str::<Value>(body).is_ok()
                     } else {
@@ -994,7 +1045,7 @@ impl ToolText {
                 .map(|(at, _)| at);
             let Some(end) = end else {
                 // an unknown tool is not streamed: it fails once complete, so its whole text reaches the log
-                if let Some((name, args)) = self.preview(&self.pending[START.len()..])
+                if let Some((name, args)) = self.preview(&self.pending[start_tag.len()..])
                     .filter(|(name, _)| self.tools.iter().any(|t| t["function"]["name"] == *name))
                 {
                     calls.extend(self.emit(&name, &args)?);
@@ -1004,7 +1055,7 @@ impl ToolText {
                 }
                 break;
             };
-            let body = &self.pending[START.len()..end];
+            let body = &self.pending[start_tag.len()..end];
             let call = self.parse(body)?;
             let args = json_arguments(body, "arguments")
                 .map(|(_, args)| args.to_owned())
@@ -1019,7 +1070,7 @@ impl ToolText {
             }
             calls.extend(self.emit(call["function"]["name"].as_str().unwrap(), &args)?);
             self.calls.push(self.active.take().unwrap());
-            self.pending.drain(..end + END.len());
+            self.pending.drain(..end + end_tag.len());
         }
         self.content.push_str(&content);
         Ok((content, calls))
@@ -1030,7 +1081,7 @@ impl ToolText {
             return self.push(text, true);
         }
         let result = self.push(text, false)?;
-        if !self.pending.starts_with("<tool_call>") && !self.pending.starts_with(INK_CALL) && !self.in_block {
+        if !self.pending.starts_with(self.tags().call) && !self.pending.starts_with(INK_CALL) && !self.in_block {
             let (tail, calls) = self.push("", true)?;
             return Ok((result.0 + &tail, [result.1, calls].concat()));
         }
@@ -1069,9 +1120,10 @@ impl ToolText {
         }
     }
 
-    // an unfinished GLM call so far, a prefix of parse's: its name once a tag follows it, its finished arguments, then
+    // an unfinished GLM or Hy call so far, a prefix of parse's: its name once a tag follows it, its finished arguments, then
     // an open string one up to a possible end tag
     fn preview_glm(&self, body: &str) -> Option<(String, String)> {
+        let tags = self.tags();
         let at = body.find('<')?;
         let name = body[..at].trim();
         let schema = self
@@ -1081,23 +1133,23 @@ impl ToolText {
             .map(|t| &t["function"]["parameters"]["properties"]);
         let (mut rest, mut args, mut count) = (&body[at..], "{".to_owned(), 0);
         loop {
-            let Some((key, value)) = rest.trim_start().strip_prefix(GLM_KEY).and_then(|s| s.split_once(GLM_KEY_END))
+            let Some((key, value)) = rest.trim_start().strip_prefix(tags.key).and_then(|s| s.split_once(tags.key_end))
             else {
                 break;
             };
-            let Some(value) = value.trim_start().strip_prefix(GLM_VALUE) else {
+            let Some(value) = value.trim_start().strip_prefix(tags.value) else {
                 break;
             };
             let key = key.trim();
-            let end = value.match_indices(GLM_VALUE_END).map(|(i, _)| i).find(|i| {
-                let next = value[i + GLM_VALUE_END.len()..].trim_start();
-                next.starts_with(GLM_KEY) || next.starts_with("</tool_call>")
+            let end = value.match_indices(tags.value_end).map(|(i, _)| i).find(|i| {
+                let next = value[i + tags.value_end.len()..].trim_start();
+                next.starts_with(tags.key) || next.starts_with(tags.call_end)
             });
             let spec = schema.map(|s| &s[key]).unwrap_or(&Value::Null);
             let text = if let Some(end) = end {
                 parameter_value(spec, &value[..end]).ok()?.to_string()
             } else if string_parameter(spec) {
-                let end = value.find(GLM_VALUE_END).unwrap_or(value.len() - suffix_overlap(value, GLM_VALUE_END));
+                let end = value.find(tags.value_end).unwrap_or(value.len() - suffix_overlap(value, tags.value_end));
                 let mut text = json!(&value[..end]).to_string();
                 text.pop();
                 text
@@ -1114,13 +1166,13 @@ impl ToolText {
             let Some(end) = end else {
                 break;
             };
-            rest = &value[end + GLM_VALUE_END.len()..];
+            rest = &value[end + tags.value_end.len()..];
         }
         Some((name.to_owned(), args))
     }
 
     fn preview(&self, body: &str) -> Option<(String, String)> {
-        if self.kind == Kind::Glm {
+        if self.keyed() {
             return self.preview_glm(body);
         }
         if let Some((name, args)) = json_arguments(body, "arguments") {

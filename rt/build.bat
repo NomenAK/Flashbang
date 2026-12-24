@@ -23,6 +23,8 @@ if not exist ..\build\fbcu_rt.obj %NV% --default-stream per-thread -o ..\build\f
 %NV% -o ..\build\m5n.obj m5n.cu || exit /b 1
 %NV% -o ..\build\m5n_vision.obj m5n_vision.cu || exit /b 1
 %NV% -o ..\build\glimmer_vision.obj glimmer_vision.cu || exit /b 1
+%NV% -o ..\build\hy.obj hy.cu || exit /b 1
+%NV% -o ..\build\hy_vision.obj hy_vision.cu || exit /b 1
 set CF=/nologo /O2 /Oi /GS- /std:c++20 /EHsc /Z7 /W3 /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS
 rem fbop kernels, one TU per ISA with its own /arch (as in ..\src\build.bat), rebuilt when anything in ..\src is newer
 set STALE=1
@@ -39,7 +41,7 @@ cl %CF% /c /arch:AVX2 /Fo..\build\glue_avx2.obj glue.cpp || exit /b 1
 rem main.obj first: shared COMDATs (CRT/std) resolve to the baseline copies, not an /arch TU's
 cl %CF% /bigobj /I"%CUDA_PATH_V12_9%\include" /Fo..\build\ main.cpp /Fe:flashbang.exe /link ..\build\rtisa\scalar.obj ..\build\rtisa\sse42.obj ^
     ..\build\rtisa\avx2.obj ..\build\rtisa\avxvnni.obj ..\build\rtisa\avx512.obj ..\build\rtisa\avx512vnni.obj ^
-    ..\build\rtisa\amx.obj ..\build\glue_base.obj ..\build\glue_avx2.obj ..\build\fbcu_rt.obj ..\build\ops.obj ..\build\dsf.obj ..\build\ink.obj ..\build\ink_vision.obj ..\build\dflash.obj ..\build\glm.obj ..\build\glm_vision.obj ..\build\flux.obj ..\build\m5n.obj ..\build\m5n_vision.obj ..\build\glimmer_vision.obj "/LIBPATH:%CUDA_PATH_V12_9%\lib\x64" cudart.lib || exit /b 1
+    ..\build\rtisa\amx.obj ..\build\glue_base.obj ..\build\glue_avx2.obj ..\build\fbcu_rt.obj ..\build\ops.obj ..\build\dsf.obj ..\build\ink.obj ..\build\ink_vision.obj ..\build\dflash.obj ..\build\glm.obj ..\build\glm_vision.obj ..\build\flux.obj ..\build\m5n.obj ..\build\m5n_vision.obj ..\build\glimmer_vision.obj ..\build\hy.obj ..\build\hy_vision.obj "/LIBPATH:%CUDA_PATH_V12_9%\lib\x64" cudart.lib || exit /b 1
 rem the shared CUDA runtime
 if not exist cudart64_12.dll copy "%CUDA_PATH_V12_9%\bin\cudart64_12.dll" . >nul
 echo built fbref.exe flashbang.exe

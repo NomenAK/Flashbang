@@ -47,6 +47,7 @@ Source: "expert-stats-35b.bin"; DestDir: "{app}"; Flags: ignoreversion
 Source: "expert-stats-dsf.bin"; DestDir: "{app}"; Flags: ignoreversion
 Source: "expert-stats-glm.bin"; DestDir: "{app}"; Flags: ignoreversion
 Source: "expert-stats-m5n.bin"; DestDir: "{app}"; Flags: ignoreversion
+Source: "expert-stats-hy.bin"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Flashbang"; Filename: "{app}\flashbang-desktop.exe"

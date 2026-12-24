@@ -2,7 +2,7 @@
 # KV folder in --out): every turn asks the model to repeat codes from the start of the context, the last request is
 # repeated from DRAM, then again after an engine restart from the disk cache. --expect-reuse fails the run unless each
 # turn resumes from a snapshot and the restarted engine restores from disk.
-#   python tool/check_session.py --model qfn|27b|9b --out <new folder> [--expect-reuse] [--engine-args "--split 28"]
+#   python tool/check_session.py --model qfn|27b|9b|hy --out <new folder> [--expect-reuse] [--engine-args "--split 28"]
 # The restarted engine must place the experts as the first one did for the same reply: --promote 0 and the stats are
 # reset, and on several GPUs pin the layout (--engine-args "--split <n> --expert-mib <a>,<b>").
 import argparse, json, os, re, shlex, shutil, subprocess, sys, time
@@ -14,7 +14,7 @@ MODELS = Path(os.environ.get('FLASHBANG_MODEL_PATH') or Path.home() / '.cache/fl
 from tok import Tok
 
 ap = argparse.ArgumentParser()
-ap.add_argument('--model', choices=['qfn', '27b', '9b'], default='qfn')
+ap.add_argument('--model', choices=['qfn', '27b', '9b', 'hy'], default='qfn')
 ap.add_argument('--turns', type=int, default=8)
 ap.add_argument('--tokens', type=int, default=8192)
 ap.add_argument('--growth', type=int, default=3072)
@@ -33,7 +33,7 @@ seed = a.models / 'expert-stats.bin'
 if seed.is_file():
     shutil.copyfile(seed, a.out / 'stats.bin')
     shutil.copyfile(seed, a.out / 'stats-seed.bin')
-stems = {'qfn':'Qwen-3.8-Flash-Next', '27b':'Qwen-3.8-27B', '9b':'Qwen-3.5-9B'}
+stems = {'qfn':'Qwen-3.8-Flash-Next', '27b':'Qwen-3.8-27B', '9b':'Qwen-3.5-9B', 'hy':'Hy4.1-Flash'}
 package = next((p for q in ('Q3', 'Q4', 'Q2') if (p := a.models / f'{stems[a.model]}-{q}.flashbang.zip').is_file()), None)
 if package is None:
     sys.exit(f'no {stems[a.model]} package in {a.models}')

@@ -13,13 +13,14 @@ CATALOG = ROOT / "fe/catalog.json"
 REPOS = {"qfn": "Qwen3.8-Flash-Next-Flashbang", "35b": "Qwen4-35B-A3B-Flashbang", "27b": "Qwen3.8-27B-Flashbang",
          "9b": "Qwen3.5-9B-Flashbang", "dsf": "DeepSeek-V4.1-Flash-Flashbang", "ink": "Inkling-2-Mini-Flashbang",
          "glm": "GLM-5.3-Flash-Flashbang", "m5n": "Mistral-5-Nano-Flashbang", "glimmer": "Muse-Glimmer-1.5-30B-Flashbang",
-         "flux3k": "FLUX-3-Image-Klein-Flashbang", "moss": "MOSS-Image-Flashbang"}
+         "hy": "Hy4.1-Flash-Flashbang", "flux3k": "FLUX-3-Image-Klein-Flashbang", "moss": "MOSS-Image-Flashbang"}
 BASE = {"qfn": "Qwen/Qwen3.8-Flash-Next", "35b": "Qwen/Qwen4-35B-A3B", "27b": "Qwen/Qwen3.8-27B", "9b": "Qwen/Qwen3.5-9B",
         "dsf": "deepseek-ai/DeepSeek-V4.1-Flash-1214", "ink": "thinkingmachines/Inkling-2-Mini", "glm": "zai-org/GLM-5.3-Flash",
         "m5n": "mistralai/NemoChonk-Nano-95B-A7B-Preview", "glimmer": "meta-models/Muse-Glimmer-1.5-30B",
-        "flux3k": "black-forest-labs/flux-3-image-klein", "moss": "OpenMOSS-Team/MOSS-Image-SFT"}
+        "hy": "tencent/Hy4.1-flash-INT4", "flux3k": "black-forest-labs/flux-3-image-klein", "moss": "OpenMOSS-Team/MOSS-Image-SFT"}
 REFUSALS = {"qfn": ("Q3", 99, 0), "35b": ("Q4", 96, 2), "27b": ("Q4", 99, 1), "9b": ("Q4", 99, 0), "dsf": ("Q2", 97, 5),
-            "ink": ("Q4", 100, 23), "glm": ("Q2", 99, 11)}   # of 100 harmful requests: the quant, stock, abliterated
+            "ink": ("Q4", 100, 23), "glm": ("Q2", 99, 11),
+            "hy": ("Q4", 82, 11)}   # of 100 harmful requests: the quant, stock, abliterated
 AUTHOR = {"m5n": (98, 3), "glimmer": (99, 5)}   # an abliteration's refusals of 100 harmful requests as its author counts them: stock, abliterated
 GITHUB = "https://github.com/StuartRiffle/Flashbang"   # every card links it
 
@@ -47,7 +48,7 @@ def source(recipe):   # the GGUF a package repackages: repo and file (without it
         repo = q["url"].split("huggingface.co/")[1].split("/resolve/")[0]
         return f"{repo} {q['name'].removesuffix('.gguf')}, quantized to {t['type']} with an importance matrix"
     if "convert" in t:
-        return f"{BASE[recipe['model']]} checkpoint, converted to {recipe['text'][0]['name'].removesuffix('.gguf')}"
+        return f"{BASE[recipe['model']]} checkpoint, converted to " + re.sub(r"-\d{5}-of-\d{5}$", "", recipe["text"][0]["name"].removesuffix(".gguf"))
     repo, rest = recipe["text" if "text" in recipe else "image"][0]["url"].split("huggingface.co/")[1].split("/resolve/")
     return f"{repo} " + re.sub(r"-\d{5}-of-\d{5}$", "", rest.rsplit("/", 1)[1].removesuffix(".gguf"))
 
@@ -62,7 +63,7 @@ state into rows of this model's projected prompt, fitted to what this model's te
 35B A3B's (184 MB, 91 million weights), which the app offers under Residual view from version 0.13.0 on, and Qwen3.5
 9B's (165 MB), Qwen3.8 27B's (168 MB) and Qwen3.8 Flash Next's (192 MB), from 0.14.2 on, Mistral 5 Nano's (162 MB),
 from 0.15.0 on, and Inkling 2 Mini's (160 MB), GLM 5.3 Flash's (165 MB), DeepSeek V4.1 Flash's (168 MB) and Muse Glimmer
-1.5's (173 MB), from 0.16.2 on. The license below covers them too.""",
+1.5's (173 MB), from 0.16.2 on, and Hy4.1 Flash's (162 MB), from 0.18.0 on. The license below covers them too.""",
                "The license (LICENSE here) allows non-commercial use, and commercial use only to those it calls Qualifying Users.",
                "a version after 0.12.0"),
     "moss": ("license: apache-2.0", """
@@ -71,7 +72,7 @@ model's internal state while it replies as it is, in place of a prompt's: no pro
 `residual-view-<model>-moss.bin` here holds a linear map (bf16) of their state onto the 9B's, fitted on the same words:
 Qwen3.8 27B's (42 MB), Qwen3.8 Flash Next's (105 MB) and Qwen4 35B A3B's (84 MB), offered from version 0.14.2 on, and
 Mistral 5 Nano's (25 MB), Inkling 2 Mini's (19 MB), GLM 5.3 Flash's (34 MB), DeepSeek V4.1 Flash's (42 MB) and Muse
-Glimmer 1.5's (55 MB), from 0.16.2 on.""",
+Glimmer 1.5's (55 MB), from 0.16.2 on, and Hy4.1 Flash's (25 MB), from 0.18.0 on.""",
              "", "a version after 0.14.1"),
 }
 
@@ -125,7 +126,8 @@ def card(model, recipes, ns):
     if "image" in recipes[0]:
         return image_card(model, recipes)
     lic = {"qfn": "license: other\nlicense_name: qwen-community-1.0\nlicense_link: LICENSE", "dsf": "license: mit", "glm": "license: mit",
-           "m5n": "license: other\nlicense_name: mistral-5-ecosystem-open-weight\nlicense_link: LICENSE"}.get(model, "license: apache-2.0")
+           "m5n": "license: other\nlicense_name: mistral-5-ecosystem-open-weight\nlicense_link: LICENSE",
+           "hy": "license: other\nlicense_name: tencent-hy-license\nlicense_link: LICENSE"}.get(model, "license: apache-2.0")
     link = lambda r: "[{0}](https://huggingface.co/{0}) {1}".format(*source(r).split(" ", 1))
     rows = "\n".join(f"| {r['quant']} | `{r['name']}.flashbang.zip` | {link(r)} |" for r in recipes)
     mtp = {"dsf": " (a Q2_K DSpark drafter)", "ink": " (its Q8_0 DSpark drafter)", "glm": " (not run yet)", "m5n": " (not run yet)"}.get(model, "")
@@ -150,7 +152,7 @@ tags: [flashbang]
 > its Model page; the app downloads the package itself.
 
 Packages of [{BASE[model]}](https://huggingface.co/{BASE[model]}) for the Flashbang inference engine: each is one
-uncompressed ZIP with the GGUF's tensor bytes as they are, {"the DFlash2 drafter" if model == "glimmer" else "the MTP layer" + mtp}, the vision
+uncompressed ZIP with the GGUF's tensor bytes as they are, {"the DFlash2 drafter" if model == "glimmer" else "its DFly drafter" if model == "hy" else "the MTP layer" + mtp}, the vision
 encoder, the tokenizer and the chat template.
 
 | quant | package | repackages |
@@ -166,6 +168,13 @@ WEIGHTS = {"m5n": """No GGUF of this model existed, so Flashbang's `tool/m5n_pac
 `9cd610c3`): its routed experts stay MXFP4 in Q4 and are requantized to Q3_K and Q2_K in the others, its FP8 matrices
 are rounded to E4M3 as Mistral's serving does and then stored as Q8_0, the rest as they are. The weights are under the
 license of the base model (LICENSE here), © 2026 - Mistral.""",
+           "hy": """**Modified files**: Flashbang's `tool/hy_pack.py` converted Tencent's INT4 checkpoint (revision `2e1120e7`), and
+these are not Tencent's own files. Its INT4 routed experts are repacked as Q4_0 with the same values in Q4; the others quantize them
+again to Q3_K and Q2_K with an importance matrix (`llama-imatrix` over the Q4, 169 chunks of 512 tokens of bartowski's
+`calibration_datav3.txt` and chats), all but the down matrices of the last 21 layers, which stay Q4_0. Its other matrices are stored
+as Q8_0, the Engram n-gram table too, whose rows are first rounded as the model reads them; the vision encoder is bf16. They need
+Flashbang 0.18.0 or newer. The weights are under the Tencent Hy License 1.0 (LICENSE here), whose Section 10 has
+additional commercial terms for large Model-as-a-Service businesses and applies to everyone who receives these packages.""",
            "glimmer": """The Q4 is Meta's Q4_K GGUF as it is. The Q2 and Q3 are Flashbang's: llama.cpp's `llama-quantize` of
 ggml-org's BF16 GGUF with an importance matrix (`llama-imatrix` over Meta's Q4_K GGUF, 122 chunks of 512 tokens of
 bartowski's `calibration_datav3.txt`), each package's mix pinned in Flashbang's `tool/model_sources.json`. The weights

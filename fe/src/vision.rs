@@ -15,6 +15,8 @@ pub const GLM_IMAGE: u32 = 154854;
 pub const MISTRAL_IMAGE: u32 = 10;
 // Muse Glimmer's <|patch|>: an image's grid of them, between <|image_start|> and <|image_end|> (Kind::frame)
 pub const GLIMMER_IMAGE: u32 = 200092;
+// Hy4.1's <｜hy_image▁pad:opensource｜>, between its start and end tokens: an image's rows of wt pads and a newline column
+pub const HY_IMAGE: u32 = 120120;
 
 // whose chat format (its replies' reasoning and tool calls) and image plan and pad token a model takes (from its chat
 // template)
@@ -29,6 +31,8 @@ pub enum Kind {
              // efforts low, high and max
     Glimmer, // Muse Glimmer's ATEM messages to recipients (to=self: reasoning, which the model opens), <atem:invoke>
              // tool calls; efforts low, medium, high and xhigh
+    Hy, // Hy4.1's tags, which end in :opensource: compact reasoning as Qwen4's, GLM's tool calls in a <tool_calls> block;
+        // efforts high and no_think
 }
 
 impl Kind {
@@ -40,6 +44,7 @@ impl Kind {
             Kind::Glm => GLM_IMAGE,
             Kind::Mistral => MISTRAL_IMAGE,
             Kind::Glimmer => GLIMMER_IMAGE,
+            Kind::Hy => HY_IMAGE,
         }
     }
 
@@ -50,6 +55,11 @@ impl Kind {
             Kind::Glimmer => (&[200080], &[200081]),
             _ => (&[], &[]),
         }
+    }
+
+    // the tag that ends the reasoning
+    pub fn think_end(self) -> &'static str {
+        if self == Kind::Hy { "</think:opensource>" } else { "</think>" }
     }
 }
 
@@ -270,6 +280,34 @@ fn glimmer_plan(image: &RgbImage, maximum: usize) -> Picture {
     }
 }
 
+// Hy4.1's plan (transformers' HYV4VLImageProcessor, smart_resize): sides rounded (half to even) to multiples of 32
+// (16-pixel patches, 2 x 2 merge), scaled together to at least 4 tokens and at most maximum (the model's 4096), the image
+// stretched to them (bicubic: its config's Lanczos is not used). Its prompt grid has a newline column more: nx = w / 32 + 1
+fn hy_plan(image: &RgbImage, maximum: usize) -> Picture {
+    let (w, h) = (image.width() as f64, image.height() as f64);
+    let maximum = maximum.min(4096) as f64;
+    let (mut wt, mut ht) = ((w / 32.).round_ties_even(), (h / 32.).round_ties_even());
+    if wt * ht > maximum {
+        let beta = (w * h / (maximum * 1024.)).sqrt();
+        (wt, ht) = ((w / beta / 32.).floor().max(1.), (h / beta / 32.).floor().max(1.));
+    } else if wt * ht < 4. {
+        let beta = (4096. / (w * h)).sqrt();
+        (wt, ht) = ((w * beta / 32.).ceil(), (h * beta / 32.).ceil());
+    }
+    // (a very long image's short side of 32 can still make too many)
+    ht = ht.min(maximum);
+    wt = wt.min((maximum / ht).floor());
+    let (wt, ht) = (wt as u32, ht as u32);
+    Picture {
+        position: 0,
+        nx: wt + 1,
+        ny: ht,
+        w: wt * 32,
+        h: ht * 32,
+        rgb: resize(image, wt * 32, ht * 32),
+    }
+}
+
 // a transparent image over white (Pillow's blend, as mistral-common and vLLM convert one)
 fn over_white(image: &image::RgbaImage) -> RgbImage {
     RgbImage::from_fn(image.width(), image.height(), |x, y| {
@@ -303,6 +341,35 @@ pub fn mistral_order(messages: &mut [&Value]) {
         };
         messages[i..end].sort_by_key(|m| key(m));
         calls.clear();
+        i = end;
+    }
+}
+
+// the same for Hy4.1's template: a run of tool results right after its assistant message in its calls' order, if their ids
+// match one to one
+pub fn hy_order(messages: &mut [&Value]) {
+    let mut i = 0;
+    while i < messages.len() {
+        if messages[i]["role"] != "tool" {
+            i += 1;
+            continue;
+        }
+        let end = messages[i..].iter().position(|m| m["role"] != "tool").map_or(messages.len(), |n| i + n);
+        let run = messages[i..end].to_vec();
+        let calls = i.checked_sub(1).filter(|&a| messages[a]["role"] == "assistant").and_then(|a| messages[a]["tool_calls"].as_array());
+        let ordered = calls.filter(|c| c.len() == run.len()).and_then(|calls| {
+            calls
+                .iter()
+                .map(|call| {
+                    let id = call["id"].as_str().filter(|id| !id.is_empty())?;
+                    let mut hits = run.iter().filter(|m| m["tool_call_id"] == id);
+                    hits.next().filter(|_| hits.next().is_none()).copied()
+                })
+                .collect::<Option<Vec<_>>>()
+        });
+        if let Some(ordered) = ordered {
+            messages[i..end].copy_from_slice(&ordered);
+        }
         i = end;
     }
 }
@@ -354,6 +421,7 @@ pub async fn prepare(part: &Value, maximum: usize, kind: Kind) -> Result<Picture
             Kind::Glm => return Ok(glm_plan(&image, maximum)),
             Kind::Mistral => return Ok(mistral_plan(&image, maximum)),
             Kind::Glimmer => return Ok(glimmer_plan(&image, maximum)),
+            Kind::Hy => return Ok(hy_plan(&image, maximum)),
             Kind::Qwen | Kind::Qwen4 => {}
         }
         let (w, h) = (w as f64, h as f64);
@@ -560,6 +628,47 @@ mod tests {
             let fnv = out.iter().fold(0xcbf29ce484222325_u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100000001b3));
             assert_eq!((fnv, &out[..6]), (hash, &first[..]), "{w}x{h}");
         }
+    }
+
+    // transformers' smart_resize (factor 32, 4096 to 4194304 pixels), as (w / 32, h / 32); then fewer tokens than the image
+    // wants
+    #[test]
+    fn hy_plans() {
+        const HY_SIZES: [(u32, u32, (u32, u32)); 15] = [
+            (640, 480, (20, 15)), (1920, 1080, (60, 34)), (4000, 3000, (73, 55)), (1, 1, (2, 2)), (80, 80, (2, 2)),
+            (48, 80, (2, 2)), (16, 16, (2, 2)), (50, 40, (3, 2)), (2000, 10, (29, 1)), (10, 2000, (1, 29)),
+            (100, 3000, (3, 94)), (1376, 768, (43, 24)), (2048, 2048, (64, 64)), (2064, 2064, (64, 64)), (30, 300, (1, 9)),
+        ];
+        let plan = |w, h, maximum| {
+            let p = hy_plan(&RgbImage::new(w, h), maximum);
+            assert_eq!((p.rgb.len(), p.w, p.h), ((p.w * p.h * 3) as usize, (p.nx - 1) * 32, p.ny * 32));
+            assert!(((p.nx - 1) * p.ny) as usize <= maximum.min(4096));
+            (p.nx - 1, p.ny)
+        };
+        for (w, h, want) in HY_SIZES {
+            assert_eq!(plan(w, h, 4096), want, "{w}x{h}");
+        }
+        assert_eq!(plan(4000, 3000, 16384), plan(4000, 3000, 4096));
+        assert_eq!(plan(1920, 1080, 1024), (42, 24));
+        assert_eq!(plan(2000, 10, 8), (8, 1));
+    }
+
+    // Hy's template's tool results in their calls' order; as they came when an id is missing, repeated or unknown
+    #[test]
+    fn hy_tool_order() {
+        let order = |ids: [Value; 2], results: &[&str]| {
+            let mut messages = vec![serde_json::json!({"role":"assistant","tool_calls":[{"id":ids[0]},{"id":ids[1]}]})];
+            messages.extend(results.iter().map(|id| serde_json::json!({"role":"tool","tool_call_id":id})));
+            let mut order = messages.iter().collect::<Vec<_>>();
+            hy_order(&mut order);
+            order[1..].iter().map(|m| m["tool_call_id"].as_str().unwrap()).collect::<String>()
+        };
+        let ids = |a: &str, b: &str| [a.into(), b.into()];
+        assert_eq!(order(ids("a", "b"), &["b", "a"]), "ab");
+        assert_eq!(order(ids("a", "b"), &["b", "x"]), "bx");
+        assert_eq!(order(ids("a", "b"), &["b", "b"]), "bb");
+        assert_eq!(order(ids("a", "b"), &["b"]), "b");
+        assert_eq!(order(["a".into(), Value::Null], &["b", "a"]), "ba");
     }
 
     // Mistral's template's tool results in their calls' order, results without a pending call last

@@ -110,7 +110,7 @@ struct Config {
         add("residual_format", "f32", "live", "Memory and formats", "choice", "f32,bf16",
             "the residual between GPUs at a stage boundary (bf16: half the PCIe bytes, slightly less exact)");
         add("kv_format", "f16", "drain", "Memory and formats", "choice", "f32,f16,bf16,e4m3",
-            "KV cache elements (e4m3: FP8 without scales, half the bytes of f16; Qwen and Mistral 5 Nano, DeepSeek/Inkling/GLM use f16)");
+            "KV cache elements (e4m3: FP8 without scales, half the bytes of f16; Qwen and Mistral 5 Nano, DeepSeek/Inkling/GLM/Hy4.1 use f16)");
         add("waves", "0", "restart", "Scheduling", "int", "",
             "steps in flight, each with its own workspaces: enough to keep every GPU busy (0: two per GPU, to fill the gaps of the CPU "
             "experts; DSF: about four in all, one per GPU on four; one for a dense model or when every expert fits); the running "
@@ -127,7 +127,7 @@ struct Config {
             "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024, Mistral 5 Nano's to 8192 (0: Flash Next and the 35B "
             "1024, or 256 with DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else GLM 256 and Mistral 8192): a longer prompt chunk reads "
             "each expert's weights, on a GPU or the CPU, for more rows; above 256 a GLM or Mistral step also holds 128 rows with logits "
-            "(drafts), not 64. Bigger workspaces (M5N's GPU experts run in passes of 1024 tokens)");
+            "(drafts), not 64. Bigger workspaces (M5N's GPU experts run in passes of 1024 tokens). Hy4.1 Flash: 256 to 512, 0: 256");
         add("fp4_parts", "2", "restart", "Scheduling", "int", "",
             "NVFP4 experts on RTX 50 and RTX PRO Blackwell GPUs (an engine built with sm_120a code): their prompt steps multiply on the "
             "FP4 tensor cores, the activations as the sum of this many 4-bit parts (1: as NVIDIA's engines, faster in long steps; 2: "
@@ -158,8 +158,8 @@ struct Config {
             "take the refusal directions in the package (a community abliteration's) out of what the model's layers write, as it runs: it "
             "then answers most of what the stock model declines, with no built-in guardrails; replies on the way go on with the change");
         add("mtp", "1", "restart", "Model and server", "bool", "",
-            "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark drafter (a block of "
-            "up to 5 a step for DeepSeek, 7 for Inkling), verified in the next step");
+            "draft tokens with the model's bundled MTP layer (one a step, up to mtp_depth) or its DSpark or DFly drafter (a block of "
+            "up to 5 a step for DeepSeek, 7 for Inkling and Hy4.1 Flash), verified in the next step");
         add("dflash", "auto", "restart", "Model and server", "choice", "auto,0,1",
             "Qwen3.8 Flash Next, Qwen4 35B A3B, Qwen3.8 27B and Muse Glimmer 1.5: draft with the package's DFlash2 drafter "
             "(incoai's, RadixArk's, z-lab's, Meta's: 5 layers over the model's hidden states, a block of 7 drafts a step; on the "
@@ -172,7 +172,7 @@ struct Config {
             "drafts only while at most this many streams run (QFN's and DeepSeek's drafts pay at light load; under load their GPUs are "
             "better used without), and that many slots keep what undoes a rejected draft: QFN's and Mistral 5 Nano's a second state "
             "buffer, a dense model's a log of its drafts (DSF: every slot may draft; 0: auto: 8, a dense model and Inkling 64, every "
-            "load, GLM 1, Mistral 5 Nano 2)");
+            "load, GLM 1, Mistral 5 Nano and Hy4.1 Flash 2)");
         add("mtp_depth", "0", "restart", "Model and server", "int", "",
             "MTP drafts a step at most (QFN and the dense models with a draft vocabulary, Mistral 5 Nano; up to 4): the MTP layer "
             "runs again on its own output for each further draft, which runs while the draft head is at least mtp_min_p sure of "
@@ -188,8 +188,8 @@ struct Config {
             "extra rows pay at light load; 0: auto: QFN 2 with dflash, 4 with mtp_depth set above 1, else 1; Mistral 5 Nano 2; a "
             "dense model 8, with dflash 16)");
         add("mtp_min_p", "0", "restart", "Model and server", "str", "",
-            "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF, Inkling and dflash: the "
-            "chance that a draft and every one before it stand, for it to run (DeepSeek's by DSpark's confidence head, Inkling's "
+            "the draft head's probability a chained MTP draft needs to run (mtp_depth above 1); DSF, Inkling, Hy4.1 and dflash: the "
+            "chance that a draft and every one before it stand, for it to run (DeepSeek's and Hy4.1's by their drafters' confidence heads, Inkling's "
             "and DFlash2's by how often drafts of its probability stood). 0: auto, 0.5, DFlash2 0.2, Inkling 0.3");
         add("copy_drafts", "7", "restart", "Model and server", "int", "",
             "Qwen3.8 Flash Next and Qwen4 35B A3B: up to this many drafts a step copied from the stream's own context (the "

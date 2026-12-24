@@ -141,6 +141,30 @@ def m5n_asset(dest, s):   # Mistral 5 Nano's tokenizer.json, from its checkpoint
     return dest
 
 
+def hy_gguf(dest, recipe):
+    # Hy4.1 Flash's text (by quant), Engram, DFly or vision GGUF, converted from its pinned checkpoint by tool/hy_pack.py
+    # with ggml's quantizer (FLASHBANG_GGML: the folder with ggml-base), Q2's and Q3's text weighted by the importance
+    # matrix; all but the text are the same for every quant
+    if matches(dest, recipe):
+        return dest
+    s = SOURCES["hy_checkpoint"]
+    ckpt = dest.parent.parent / "hy-checkpoint"
+    for f in s["files"]:
+        download(dict(url=s["repo"] + f["name"], size=f["size"], sha256=f["sha256"]), ckpt / f["name"])
+    kind = recipe["convert"]
+    out = ["--" + kind] if kind in ("engram", "dfly", "vision") else ["--quant", kind, "--out"]
+    if kind in ("q2_K", "q3_K"):
+        m = dest.parent / s["imatrix"]["name"]
+        if not matches(m, s["imatrix"]):
+            raise ValueError(f"{m} is not the pinned importance matrix")
+        out = ["--imatrix", str(m), *out]
+    subprocess.run([sys.executable, "-I", str(HERE / "hy_pack.py"), "--src", str(ckpt), "--ggml", os.environ["FLASHBANG_GGML"],
+                    *out, str(dest)], check=True)
+    if not matches(dest, recipe):
+        raise ValueError("converted GGUF differs from the known-good one")
+    return dest
+
+
 def quantize_gguf(dest, recipe, folders):
     # a GGUF made by llama.cpp's llama-quantize (FLASHBANG_LLAMA: the folder with it, built from the commit the recipe's
     # "from" names) out of a pinned BF16 GGUF with a pinned importance matrix, both shared by the model's quants and
@@ -169,6 +193,8 @@ def quantize_gguf(dest, recipe, folders):
 def group_gguf(path, source, group, folders=()):   # a group's GGUF that is built rather than downloaded as it is
     if source.get("convert") == "quantize":
         return quantize_gguf(path, source, folders)
+    if source.get("from") == "hy_checkpoint":
+        return hy_gguf(path, source)
     return m5n_gguf(path, source) if "convert" in source else mtp_gguf(path, source) if group == "mtp" else dflash_gguf(path, source)
 
 

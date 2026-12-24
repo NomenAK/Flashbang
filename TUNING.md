@@ -144,6 +144,22 @@ python tool\load.py --n 16                                        the same throu
   bench --streams 1 --gen 64 --mtp 0 --promote 0 --preload wait`). DFlash2 drafts for one stream by default
   (`mtp_streams` auto 1: the KDA states of more drafting slots would take the VRAM of experts): 14.6 tok/s writing code
   against 14.0 without; from two streams it does not draft, and the experts its VRAM would hold cost 4 - 6%.
+- **HY** (Hy4.1 Flash) on a 4090 and a 3090 with a 5950X and 128 GB (`--mode bench --gen 256 --preload wait`, greedy, the
+  same routing statistics before each run; the prompts `--gen 32`), tokens a second in all and seconds to the first token:
+
+  | | code, 1 / 2 / 4 / 8 streams | prose, 1 | a prompt of 1K / 4K / 16K |
+  |---|---|---|---|
+  | Q2 | 40.4 / 61.3 / 86.2 / 124 | 37.0 | 3.4 / 10.5 / 40.8 s |
+  | Q3 | 23.1 / 39.6 / 53.1 / 65.2 | 22.5 | 7.6 / 24.4 / 100 s |
+  | Q4 | 19.6 / 32.9 / 40.6 / 46.5 | 18.8 | 7.9 / 27.7 / 112 s |
+
+  The CPU's experts set the pace, of prompts most: a step of 256 tokens routes to most of a layer's 512 experts. Steps of
+  512 (`step_tokens`) read the Q2's 1K and 4K prompts slower (3.7 and 11.9 s) and the 16K one as fast. The Q2's drafts, over
+  three runs, bring 13 - 26% writing code with one stream (33.7 and 35.8 tok/s without, 69 - 78% of them kept) and 4 - 12% with
+  two, prose nothing; with four they are within the spread and with eight they cost 9 - 11%, so the auto `mtp_streams` is 2. With
+  the Q3 and the Q4 a draft's row costs more on the CPU, and one stream runs about as fast without (23.4 and 17.7). The routing
+  statistics of `installer/expert-stats-hy.bin` are of 1.29 million tokens of replies of all kinds: with `--promote 0` four
+  streams of the Q2 write code at 72.8 tok/s from them, and at 48.4 from an hour of chats'.
 - **Expert policy**: `cpu` (default) was fastest in the four cases below, so the others are only in the file and on the
   command line. Tokens a second in all, then seconds to the first token (4090 + 3090, 5950X, `--mode bench --gen 256
   --expert-preload-all 1 --preload wait --reserve-mib 2048,1024`, the 35B with `--expert-mib 4000` so that experts

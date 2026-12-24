@@ -12,9 +12,10 @@ pub const SUFFIX: u32 = 248062;
 pub const STOPS: [u32; 6] = [248060, 248061, 248062, 248063, 248064, 248065];
 
 // Qwen's FIM tokens: Mistral's vocabulary holds text at their ids, and its model's FIM format
-// (<s>[SUFFIX]suffix[PREFIX]prefix, mistral-common's) is not known to be trained, so it has none here
+// (<s>[SUFFIX]suffix[PREFIX]prefix, mistral-common's) is not known to be trained, so it has none here;
+// Hy's vocabulary ends before them
 pub fn on(tokens: &Tokens) -> bool {
-    tokens.kind != Kind::Mistral
+    tokens.kind != Kind::Mistral && tokens.kind != Kind::Hy
 }
 pub fn stops(tokens: &Tokens) -> &'static [u32] {
     if on(tokens) { &STOPS } else { &[] }

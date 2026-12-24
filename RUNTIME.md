@@ -37,14 +37,15 @@ A `ModelInfo` may also carry its own setting defaults (`defaults`: over the engi
 
 Image models have a list of their own (`kImageModels`, an `ImageInfo` each): section 2.8.
 
-Six architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
+Seven architectures. QFN and DENSE are 3 of 4 layers Gated DeltaNet (GDN) and every 4th (`l % 4 == 3`) gated
 attention; GDN has 16 k heads of 128 (v head h uses k head h % 16), attention heads are 256 wide (DENSE's Muse Glimmer
 variant: attention in every layer, 3 of 4 within a sliding window, heads of 128; 2.2). DSF has no recurrent
 layers: sliding-window plus compressed sparse latent attention in every layer (2.3). INK loops a block of its layers
 three times a token, with window and global attention and short convolutions (2.4). GLM is 3 of 4 layers Kimi Delta
 Attention (KDA) and every 4th sparse latent attention, with hyper-connections (2.5). M5N is 32 of 40 blocks Gated
 DeltaProduct (GDP: the gated delta rule three times a token) and 8 sparse MQA without positions, with a wide residual
-of three streams and its routed experts in a 768-wide latent (2.9):
+of three streams and its routed experts in a 768-wide latent (2.9). HY is sparse latent attention in 12 of 42 layers and a
+sliding window in the others, with hyper-connections, n-gram memories and its routed experts in a latent (2.10):
 
 | arch | code | models | shape |
 |---|---|---|---|
@@ -54,16 +55,17 @@ of three streams and its routed experts in a 768-wide latent (2.9):
 | `Arch::INK` (`inkling2_loop`) | `rt/ink.h`, `rt/ink.cu`, `rt/ink_vision.h` | Inkling 2 Mini | compile time: `model/inkling-2-mini.h`, namespace `ink` |
 | `Arch::GLM` (`glm5-next`) | `rt/glm.h`, `rt/glm.cu`, `rt/glm_vision.h` | GLM 5.3 Flash | compile time: `model/glm-5.3-flash.h`, namespace `glm` |
 | `Arch::M5N` (`mistral5n`) | `rt/m5n.h`, `rt/m5n.cu`, `rt/m5n_ops.h`, `rt/m5n_vision.h`, `rt/m5n_vision.cu` | Mistral 5 Nano | compile time: `model/mistral-5-nano.h`, namespace `m5n` |
+| `Arch::HY` (`hy_v4_flash`) | `rt/hy.h`, `rt/hy.cu`, `rt/hy_ops.h`, `rt/hy_vision.h`, `rt/hy_vision.cu` | Hy4.1 Flash | compile time: `model/hy-4.1-flash.h`, namespace `hy` |
 
 The dense path reuses QFN's `Seq`, `Seg`, `Wt`, sampling and step machinery; it has no experts, n-grams or
 hyper-connections, and one wave per GPU by default. DSF reuses the same and QFN's expert machinery (`ExpertCacheT`
 shaped by its model: residency, promotions, DRAM caches, CPU expert jobs) and n-gram row cache. The conductor's body
-in `main()` is a generic lambda over an arch traits type (`QfnArchT<shape>`, `DsfArch`, `InkArch`, `GlmArch`, `M5nArch`:
+in `main()` is a generic lambda over an arch traits type (`QfnArchT<shape>`, `DsfArch`, `InkArch`, `GlmArch`, `M5nArch`, `HyArch`:
 the stage types, the shape, a few sizes), so QFN and the dense models compile to the same code as before. INK reuses
 DSF's pattern (stages of layers, its experts all resident, positional state) and its DSpark conductor paths. GLM reuses
 QFN's recurrent-state buffers, expert machinery and DFlash2 paths, and DSF's CPU expert legs. M5N reuses GLM's pipeline
 (stages of blocks, its CPU expert legs, `step_tokens`) and QFN's recurrent-state buffers, expert machinery (bundles
-without a gate) and MTP pass.
+without a gate) and MTP pass. HY reuses GLM's pipeline too, QFN's n-gram row cache and DSF's draft pass.
 
 ### 2.1 QFN forward pass
 
@@ -381,13 +383,13 @@ experts) is packaged but not run.
 
 One stored (uncompressed) ZIP64 per model and quant, `<stem>-<Q2|Q3|Q4|Q6|Q8>.flashbang.zip`, built by
 `tool/model_zip.py` from pinned GGUFs (`tool/model_sources.json`, a recipe per model and quant; a source with `convert`
-is built instead: M5N's GGUFs from Mistral's pinned checkpoint by `tool/m5n_pack.py`, its tokenizer from the checkpoint's
+is built instead: M5N's GGUFs from Mistral's pinned checkpoint by `tool/m5n_pack.py`, HY's from Tencent's by `tool/hy_pack.py`, its tokenizer from the checkpoint's
 `tekken.json` by `tool/m5n_tok.py`, Muse Glimmer's Q2 and Q3 by llama.cpp's `llama-quantize` (`FLASHBANG_LLAMA`) from a pinned
 BF16 GGUF with a pinned importance matrix (`glimmer_quant`), each checked against its pinned SHA-256): `manifest.txt` (one
 line per tensor: name, type, shape, entry), the tensor payloads at 4096-byte boundaries (a tensor over 4 GiB in entries
 of whole rows named `<entry>.0+<entry>.1+..` on its line, since Hub scanners flag members over 10 GB; `--split-parts`
 rewrites an older package so), `mtp.manifest.txt` (Flash
-Next; DSF's DSpark drafter with its tensors under `mtp.`; M5N's MTP layer, 2.9; the 27B's, the 9B's and the 35B's MTP layer
+Next; DSF's DSpark drafter with its tensors under `mtp.`; M5N's MTP layer, 2.9; HY's DFly drafter, 2.10; the 27B's, the 9B's and the 35B's MTP layer
 is the text's nextn layer; GLM's MTP layer is there but not run), `dflash.manifest.txt` (Flash Next's, the 35B's, the 27B's, Muse Glimmer's and GLM's DFlash2
 drafters, converted from incoai's, RadixArk's, z-lab's and Meta's pinned safetensors by `tool/dflash_pack.py`), `vision.manifest.txt`
 (M5N's also has `mm.img_break` and `mm.img_end`: the text model's embeddings of `[IMG_BREAK]` and `[IMG_END]` as its
@@ -395,7 +397,7 @@ Q8_0 rows read, which the encoder writes into an image's block), `abliterated.ma
 config (a recipe may bring its own assets), the base model's `LICENSE`, provenance. Each model's quants share its
 vision encoder and MTP layer; Flash Next's and the 35B's Q2 - Q4 each share their n-gram table (the GGUFs' second
 shard; the 35B's Q6 has its own, Q8_0). A GGUF's first shard also loads directly (`--model
-<name>-00001-of-0000N.gguf`, development only: no MTP, vision or front end assets).
+<name>-00001-of-0000N.gguf`, development only: its parts from `<name>-mtp.gguf`, `-vision.gguf` .. beside it, no front end assets).
 `tool/model_publish.py` puts them in the app's catalog (`fe/catalog.json`: URL at a pinned revision, size, SHA-256,
 the bytes that want RAM or VRAM) and onto the Hugging Face Hub, a public repository per model. The engine reads tensor ranges in place (`rt/zip.h`, `rt/model.h`), never extracts.
 Loose `*.manifest.txt` trees (`tool/export_gguf.py`, `tool/manifest.py`) load too; their parts are
@@ -409,7 +411,7 @@ of strength s_j. The engine does that to the matrix's output instead of the matr
 sum_j b_j (b_j . y). It is the same edit whatever the matrix's type, without a second quantization, and on the CPU's and
 GPUs' experts alike: an MoE layer's sum of routed and shared experts takes one projection where a LoRA of them has a
 product per expert. Most are a step of the kernel that adds the output to the residual (`op_add_edit`, `op_gr_write`,
-`op_moe_combine`), the others a kernel of their own (`op_edit`: GLM, DSF, INK, M5N, and Muse Glimmer, whose directions
+`op_moe_combine`), the others a kernel of their own (`op_edit`: GLM, DSF, INK, M5N, and Muse Glimmer and HY, whose directions
 are of a writer's output before its post norm). On an RTX 5090 an edit of two directions adds 3 us to a layer's write of
 up to 64 tokens (`tool/check_fusion.cu`), so 0.2 ms to a step of the 35B.
 
@@ -420,8 +422,8 @@ at most (Muse Glimmer's 104 directions, one per writer):
 | tensor | edits | models |
 |---|---|---|
 | `blk.<l>.attn.edit` | the attention's or GDN's (KDA's, GDP's) output | all |
-| `blk.<l>.ffn.edit` | the FFN's output: a dense FFN's, or the routed and shared experts' sum (M5N: the shared expert's and the latent's projection up, each) | QFN, 35B, 27B, 9B, M5N, Glimmer |
-| `blk.<l>.shexp.edit` | the shared expert's alone, or a dense layer's FFN's | GLM, DSF |
+| `blk.<l>.ffn.edit` | the FFN's output: a dense FFN's, or the routed and shared experts' sum (M5N: the shared expert's and the latent's projection up, each; HY: the routed experts' projection up) | QFN, 35B, 27B, 9B, M5N, Glimmer, HY |
+| `blk.<l>.shexp.edit` | the shared expert's alone, or a dense layer's FFN's | GLM, DSF, HY |
 | `blk.<l>.engram.edit` | the Engram value | DSF |
 | `embd.edit` | the token embedding, as the CPU reads its rows | 27B |
 
@@ -446,6 +448,7 @@ M5N, Muse Glimmer: its author's count, at reasoning effort low, not yet Flashban
 | INK | OpenUncensored's | their rank-2 LoRA | two directions, s = 4 and (the looped layers) 2.5, layers 4 - 23's attention | 100, 23 |
 | M5N | OpenUncensored's | their rank-2 basis and strength per block | two directions, s = 1, blocks 8 - 35's mixer and FFN | its author's: 98, 3 |
 | Glimmer | OpenUncensored's | a unit direction and strength per writer | one direction (layer 28's) through each post norm's gain, s = 1, every layer's attention and FFN | its author's: 99, 5 |
+| HY | mrfakename's, of Hy4 Flash (the release before) | its edits as an `.npz` | one direction through each post norm's gain, every layer's attention, layers 31 - 37's shared expert and 26 - 41's routed output | 82, 11 |
 
 ### 2.8 Image models
 
@@ -548,7 +551,8 @@ Mistral 5 Nano its head's read before the norm, its three streams summed by thei
 `rt/m5n.h`; its chat template's tokens, left out of a picture, are its first 1000 ids), and so of GLM the mean of the
 residual's four copies (4096; `mix` in `rt/glm.h`), of DeepSeek their sum weighted by P (5120; `mix` in `rt/dsf.h`; a
 prompt's chunks that skip the last layers leave none) and of Inkling the depth mix of its blocks (2304; `mind` in
-`rt/ink.h`), all three by `qfn::mind_rows`. For FLUX 3 a small causal
+`rt/ink.h`), and of Hy4.1 Flash what its head reads of the four streams, before the norm (3072; `mix` in `rt/hy.h`), all four by
+`qfn::mind_rows`. For FLUX 3 a small causal
 transformer on the image model's GPU turns those of the last 72 tokens into rows of FLUX 3's projected prompt (3072
 floats each), and FLUX runs on them in place of a prompt's. `dream_map` is that network, a file fitted for one language
 model and one image model: "DRM2", eight int32 (the taps' width K, the rows' D, the text's places N, the rows of the
@@ -571,7 +575,7 @@ of the variance, and the passage's own rows are the nearest of 4000 for 93%, 93%
 Mistral 5 Nano's (162 MB), on its states as it reads the same texts in its own chat template, a FLUX
 token's row that of its token that reads the FLUX token's last byte, 60% and 85% (a matrix: 41% and 68%, the 9B's 56%
 and 90%; normalizing its rows changes neither). Muse Glimmer's (173 MB), fitted so on its Q4_K's states, 68% and 93% (a
-matrix: 53% and 85%), Inkling's (160 MB), on its Q4's, 62% and 88%. GLM's (165 MB) and DeepSeek's (168 MB), on their
+matrix: 53% and 85%), Inkling's (160 MB), on its Q4's, 62% and 88%, Hy4.1 Flash's (162 MB), on its Q2's, 65% and 91%. GLM's (165 MB) and DeepSeek's (168 MB), on their
 Q2's, are fitted on a random sample, 260 of the 1,314 texts (3,029 passages), and held out on 24 others (269): 54% and
 51%, the passage's own rows the nearest of 1345 for 86% and 80%. In both the rows of a text's first token and of a few
 others (0.6% of DeepSeek's tokens of text) are up to 250 and 1,400 times as large as the rest: the means and deviations
@@ -632,7 +636,7 @@ tokens, then each of the D outputs scaled to the spread of the 9B's (ridge shrin
 others: the cosine after the norm is 0.82 and 0.76 (medians 0.84 and 0.80; the mean row's 0.34). The 35B's (84 MB), of
 193,000 tokens of 240 passages of replies, 0.68 on 30 others. Mistral 5 Nano's (25 MB), of the same
 texts in its own chat template, each 9B row paired with its row that has read the same bytes, 0.65 (median 0.69); Muse
-Glimmer's (55 MB) so, 0.74 (median 0.78), and Inkling's (19 MB) 0.69 (0.74). GLM's (34 MB) and DeepSeek's (42 MB), of
+Glimmer's (55 MB) so, 0.74 (median 0.78), Inkling's (19 MB) 0.69 (0.74) and Hy4.1 Flash's (25 MB) 0.70 (0.73). GLM's (34 MB) and DeepSeek's (42 MB), of
 the sample of 260 texts above, 0.72 (0.74) and 0.70 (0.73), DeepSeek's fitted without its oversized rows. Of pictures
 of six held-out passages, the 27B's come out as the 9B's own for five, Flash Next's for all six
 (`misc/residual-view-moss-maps.png`).
@@ -749,6 +753,73 @@ worst row; rounding the reference's activations to bf16 as vLLM runs it moves th
 Goldens against `tool/m5n_ref.py` (section 11), Q2: 97.9% of the short prompts' tokens with `--mode test`, 98.3% with
 `--incr 1`, 97.1% with `--batch 5`; long prompts (2.3K - 3.9K tokens) 96.4% with `--incr 1` and 97.9% with `--batch 4`. The
 misses are near-ties (gaps of 0.1 or less).
+
+### 2.10 HY forward pass (llama.cpp `hy_v4_flash`)
+
+Hy4.1 Flash (tencent/Hy4.1-flash-INT4 at 2e1120e7, Tencent's own INT4 of it): 42 layers, width 3072, vocab 120832, native
+context 1M, 512 routed experts a layer, 16 a token; as GLM's, the hottest are resident and the misses run on the CPU.
+
+```
+R_c = E[tok] (4 copies)                                           hyper-connections: R is 4 x 3072 a token
+for l in 0..41:
+  Engram(l) in layers 1, 11, 21, 31: R += its rows' projection, gated a stream
+  for F in [Attention, l == 0 ? SwiGLU 13824 : MoE]:
+    pre, post = sigmoid of a projection of RMSNorm(vec(R))        8 a token
+    y = F(RMSNorm(sum_c pre_c R_c)); R_c += post_c RMSNorm(y)     the streams are not mixed
+logits = W_out RMSNorm(sum_c pre_c R_c)                           with coefficients of its own
+
+Attention(x): MLA over one 512-wide latent (K = V) and a 64-wide rotary key beside it; a head's q is 192 plain dims (W_k_b
+              absorbed into them) and 64 rotary; W_v_b applied to its output; scores / 16, a learned sink a head, a
+              sigmoid gate on the output
+              layers 0, 1, 5, .., 41 (32 heads, theta 1e7): every position while the query has up to 511 complete pools of 4
+              before its own, else the 511 its indexer scores best and its own; the other 30 (64 heads, theta 1e4): the last 512
+MoE(x):       16 of 512 by sigmoid scores and a bias, in a latent of 1536 between two projections; plus a shared expert at
+              full width; the routed experts' SwiGLU clamped at 10
+Engram:       the token and the 2 before it hash to 16 rows of 96 (2- and 3-grams, 8 heads each) in a layer's part of
+              per_layer_token_embd; image tokens get none, and stand in the n-grams after them as their placeholder
+```
+
+Images turn by three positions: rotary pair i of the 32 by the token's t, row or column for i % 3 = 0, 1, 2, the last two by
+t; a pooled index key turns by its first member's. State: a slot has rings of 1024 positions (`HY_RING`), the latents of
+each window layer and the pool inputs of each sparse one, so a step takes 256 to 512 tokens (`step_tokens`) and nothing
+recurrent needs a second buffer; a KV page holds the sparse layers' latents and pooled keys of its 128 positions. Any
+layer may start a stage. The n-gram rows are read from the drive through QFN's row cache in DRAM.
+
+`tool/hy_pack.py` converts the checkpoint: its routed experts (INT4, a scale per 128 weights) are Q4_0 as they are (Q4) or
+quantized again to Q3_K and Q2_K with an importance matrix, all but the down matrices of layers 21 - 41, which stay Q4_0; the
+Engram's rows are rounded to E4M3 times a row's scale first, as the model was trained to read them. Against the Q4 (llama.cpp's
+`llama-perplexity --kl-divergence`, 21 chunks of 512 tokens of chats the matrix has not seen; text weights without the Engram):
+
+| experts | GB | mean KL divergence | same top token |
+|---|---|---|---|
+| Q2_K, no matrix | 56.9 | 0.572 | 75.9% |
+| Q2_K | 56.9 | 0.496 | 77.4% |
+| Q2_K, layers 35 - 41 Q4_0 | 62.9 | 0.445 | 79.0% |
+| **Q2**: Q2_K, down of layers 21 - 41 Q4_0 | 62.9 | 0.416 | 79.2% |
+| Q2_K, layers 1 - 14 Q4_0 | 68.8 | 0.436 | 77.7% |
+| Q2_K, every down Q4_0 | 68.5 | 0.367 | 80.6% |
+| Q2_K, layers 28 - 41 Q4_0 | 68.8 | 0.354 | 82.0% |
+| **Q3**: Q3_K, down of layers 21 - 41 Q4_0 | 75.4 | 0.167 | 86.1% |
+
+The model gives raw web text a high loss (chunks of `calibration_datav3.txt` up to 7.5 nats a token where Qwen3.5 9B has 1.5):
+transformers' code on Tencent's checkpoint gives the same chunks the same losses, so that is the model, not a fault here.
+
+DFly, the drafter (the package's `mtp.manifest.txt`): five plain blocks and a head of its own, blocks of 7 drafts. Its rows are
+the sampled token's embedding, fused with the model's last hidden state, and the mask token's; block b attends to the KV
+of the model's layer 25 + 4 b at the last kept token's picks, and to its own rows. So a block runs on the GPU that holds that
+layer, its rows moving through host memory between GPUs. The head's logits get a low-rank correction from each row and the
+draft before it; a confidence head gives a draft's chance to stand, as DSpark's (section 5). It keeps no state.
+
+Vision (`rt/hy_vision.h`): a ViT over 16 x 16 patches with a learned position grid, a 2 x 2 merge and a GELU MLP (erf, as
+transformers; llama.cpp has tanh there); an image is h / 32 rows of w / 32 tokens and a newline's. Against
+`tool/hy_vis_ref.py` its rows are within 0.07 - 0.22% (relative error) from 96 x 32 to 1376 x 736; 640 x 480 encodes in 13 ms on a
+4090 and 28 on a 3090.
+
+Greedy goldens of llama.cpp on the same file (240 tokens), at once, a token at a time and as five sequences: Q2 98.8, 99.2 and
+99.2%, Q3 98.3, 96.2 and 97.9%, Q4 99.0, 98.5 and 98.5% (of 200). Long prompts on the Q4 (2.3K to 3.9K tokens) 93.2 or 90.6%, by
+which experts the GPUs hold, in every mode alike; a control text on which the indexer has nothing to pick 91.1%, so the long
+ones' misses are the texts' close calls. Against the Q4's goldens the Q3 agrees
+in 96.0% and the Q2 in 87%.
 
 ## 3. Jobs and steps
 
@@ -916,7 +987,7 @@ loop:
   takes one more; otherwise it is parked (slot state and pages copied to a host blob, slot and pages freed) and
   waits at the back of the queue.
 - **MTP**: drafts only while at most `mtp_streams` sequences are active (0, auto: 8; a dense model and Inkling 64, every load; GLM 1;
-  M5N 2). A sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). QFN's and M5N's drafting
+  M5N and HY 2). A sequence that skips an MTP pass never drafts again (its MTP KV is incomplete). QFN's and M5N's drafting
   slots (the first `mtp_streams`) keep two recurrent-state buffers, the first `mtp_chain_streams` of them (chain
   slots) the larger of `mtp_depth` and `copy_drafts` (QFN) + 1: the kernels also write the state after each drafted step's tokens but its last to the next
   buffers in turn, and a step that keeps acc of its n tokens continues from buffer (sbuf + acc) % that count, so a rejected draft falls back to the state before it. Sampling each
@@ -1536,6 +1607,8 @@ count tuned for QFN can keep a dense model from starting, or slow it. `gpus: 2` 
   vision` does and writes the block the engine emits to `<image>.ref.f32`; `--cmp <image>` compares the engine's
   `<image>.f32` with it; `--round f16|bf16` rounds where the engine (f16) or vLLM (bf16) does, for the scale of that
   noise; `--make <picture> <image> --size WxH` crops and resizes a picture into an input.
+- `tool/hy_pack.py` converts HY's checkpoint into its text (by quant), Engram, DFly and vision GGUFs (2.6, 2.10);
+  `tool/hy_vis_ref.py` is the reference of its vision encoder, `tool/check_hy.cu` its kernels' check.
 - `tool/m5n_pack.py` converts M5N's checkpoint into its text (by quant), MTP and vision GGUFs (2.6, 2.9); `tool/m5n_tok.py`
   its `tekken.json` (v15) into a tokenizers `tokenizer.json` (byte-level BPE, ids the rank + 1000, the 1000 control
   tokens as added tokens 0 - 999, the merges rebuilt from the ranks).

@@ -15,8 +15,8 @@ pub struct Tokens {
     // tokens that end inside a character (alone they decode to U+FFFD), ascending: a reasoning budget waits past them
     pub partial: Vec<u32>,
     // its chat format (Qwen's <think> and <tool_call> blocks, Qwen4's compact ones, DeepSeek's DSML tool calls,
-    // Inkling's message blocks, GLM's <arg_key> tool calls, Mistral's special tokens, Glimmer's ATEM messages) and image
-    // plan
+    // Inkling's message blocks, GLM's <arg_key> tool calls, Mistral's special tokens, Glimmer's ATEM messages,
+    // Hy's :opensource tags) and image plan
     pub kind: crate::vision::Kind,
 }
 
@@ -92,6 +92,8 @@ impl Tokens {
             crate::vision::Kind::Mistral
         } else if template.contains("<atem:function_calls>") {
             crate::vision::Kind::Glimmer
+        } else if template.contains("<｜hy_start") {
+            crate::vision::Kind::Hy
         } else if env.get_template("chat")?.render(off).is_ok_and(|p| p.ends_with("<think></think>")) {
             crate::vision::Kind::Qwen4
         } else {
@@ -118,9 +120,9 @@ impl Tokens {
     }
 
     // the prompt opens the model's reasoning: its generation prompt ends "<think>\n" (Qwen) or "<think>" (Qwen4, DeepSeek,
-    // GLM); Mistral's and Glimmer's never do (the model opens [THINK], or its message to=self, itself)
+    // GLM) or "<think:opensource>" (Hy); Mistral's and Glimmer's never do (the model opens [THINK], or its message to=self, itself)
     pub fn opens_thinking(prompt: &str) -> bool {
-        prompt.ends_with("<think>\n") || prompt.ends_with("<think>")
+        ["<think>\n", "<think>", "<think:opensource>"].iter().any(|t| prompt.ends_with(t))
     }
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
@@ -141,7 +143,8 @@ impl Tokens {
             .or_else(|| self.tokenizer.token_to_id("<｜User｜>"))
             .or_else(|| self.tokenizer.token_to_id("<|assistant|>").filter(|_| self.kind == crate::vision::Kind::Glm))
             .or_else(|| self.tokenizer.token_to_id("[INST]").filter(|_| self.kind == crate::vision::Kind::Mistral))
-            .or_else(|| self.tokenizer.token_to_id("<|start|>").filter(|_| self.kind == crate::vision::Kind::Glimmer));
+            .or_else(|| self.tokenizer.token_to_id("<|start|>").filter(|_| self.kind == crate::vision::Kind::Glimmer))
+            .or_else(|| self.tokenizer.token_to_id("<｜hy_start:opensource｜>"));
         match ids.iter().rposition(|id| Some(*id) == start) {
             Some(n) if n >= 256 => vec![n as u32, ids.len() as u32],
             _ => Vec::new(),

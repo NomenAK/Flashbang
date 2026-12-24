@@ -47,6 +47,7 @@ The following models are supported. Weights are on Hugging Face, with a range of
 - **Muse Glimmer 1.5**, Meta's 30B dense model, also runs on GPU only.
 - **Inkling 2 Mini**, a 26B looping mixture-of-experts model, also runs on GPU only.
 - **Mistral 5 Nano**, a 95B mixture-of-experts model with 7B active parameters. The experts the GPUs can't hold run on the CPU.
+- **Hy4.1 Flash**, Tencent's 155B mixture-of-experts model with 12B active parameters and 64B of n-gram tables, read from disk through a cache in DRAM. The experts the GPUs can't hold run on the CPU.
 
 All models include abliterated versions that can be activated by toggling "refusal override" in the model settings.
 

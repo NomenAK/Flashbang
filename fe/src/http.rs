@@ -552,7 +552,7 @@ async fn chat_output(app: &App, request: Value) -> Result<(Output, Value)> {
     let (opener, end) = match session.tokens.kind {
         vision::Kind::Mistral => ("[THINK]", "[/THINK]"),
         vision::Kind::Glimmer => (crate::text::GLIMMER_SELF, "<|eom|>"),
-        _ => ("", "</think>"),
+        kind => ("", kind.think_end()),
     };
     let think = match session.tokens.tokenizer.token_to_id(end) {
         Some(end) if !opener.is_empty() || crate::tokenizer::Tokens::opens_thinking(&prompt) => {
@@ -699,8 +699,10 @@ async fn chat_output(app: &App, request: Value) -> Result<(Output, Value)> {
 async fn pictures(request: &Value, meta: &Value, kind: vision::Kind) -> Result<Vec<vision::Picture>> {
     let mut pictures = Vec::new();
     let mut messages = request["messages"].as_array().unwrap().iter().collect::<Vec<_>>();
-    if kind == vision::Kind::Mistral {
-        vision::mistral_order(&mut messages);
+    match kind {
+        vision::Kind::Mistral => vision::mistral_order(&mut messages),
+        vision::Kind::Hy => vision::hy_order(&mut messages),
+        _ => {}
     }
     for message in messages {
         if let Some(parts) = message["content"].as_array() {
@@ -1338,11 +1340,12 @@ fn test_prefill(app: &App) -> Result<Json<Value>> {
     Ok(Json(json!({"id":id, "prompt":ids.len()})))
 }
 // the chat template's options for a reply without reasoning: Inkling's, GLM's and Glimmer's have no thinking switch (their
-// least effort: none, low, low)
+// least effort: none, low, low), Hy's is its effort no_think
 fn plain(session: &crate::backend::Session) -> serde_json::Map<String, Value> {
     let effort = match session.tokens.kind {
         vision::Kind::Inkling => Some("none"),
         vision::Kind::Glm | vision::Kind::Glimmer => Some("low"),
+        vision::Kind::Hy => Some("no_think"),
         _ => None,
     };
     [("enable_thinking".into(), json!(false))]

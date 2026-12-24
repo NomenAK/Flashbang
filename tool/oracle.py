@@ -55,9 +55,12 @@ def main():
     ap.add_argument("--n", type=int, default=48, help="tokens to generate per case")
     ap.add_argument("--server", default="http://127.0.0.1:8090")
     ap.add_argument("--long", help="a long text: long-context cases instead of the short ones")
+    ap.add_argument("--plain", type=json.loads, default={"enable_thinking": False},
+                    help="the template's switch for the cases without thinking, JSON (Hy: {\"reasoning_effort\": \"no_think\"})")
     a = ap.parse_args()
     tok = Tok(a.model)
     prompts = long_prompts(tok, a.long) if a.long else PROMPTS
+    prompts = [(kind, p, a.plain if kw else {}) for kind, p, kw in prompts]
     write(a.out, generate(a.server.rstrip("/"), prompts, tok, a.n))
 
 

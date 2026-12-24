@@ -152,8 +152,8 @@ impl Sampling {
 }
 
 // A chat's sampling defaults by model id and whether its prompt opens the reasoning: the model card's recommendation
-// (Qwen3.5 9B's for general tasks; DeepSeek's, GLM's, Mistral 5 Nano's and Muse Glimmer's one set, Mistral's without
-// top-k; Inkling's card states none: Sampling's own defaults), without the Qwen cards' presence penalty: one costs the
+// (Qwen3.5 9B's for general tasks; DeepSeek's, GLM's, Mistral 5 Nano's and Muse Glimmer's one set, Mistral's and
+// Hy's without top-k; Inkling's card states none: Sampling's own defaults), without the Qwen cards' presence penalty: one costs the
 // engine its plain sampling path and MTP chains.
 pub fn recommended(model: &str, thinking: bool) -> Value {
     let qwen = |temperature, top_p| {
@@ -166,6 +166,7 @@ pub fn recommended(model: &str, thinking: bool) -> Value {
         ("glm", _) => json!({"temperature":1.0,"top_p":0.95}),
         ("m5n", _) => json!({"temperature":1.0,"top_p":1.0,"min_p":0.005,"top_k":0}),
         ("glimmer", _) => json!({"temperature":1.0,"top_p":0.95,"top_k":64}),
+        ("hy", _) => json!({"temperature":0.9,"top_p":1.0,"top_k":0}),
         _ => json!({}),
     }
 }
@@ -229,12 +230,12 @@ pub fn reasoning_budget(req: &Value, setting: [&str; 3], effort: &str, maximum: 
 }
 // auto: percent of the output limit at low, medium and high reasoning effort (the template's low, medium and xhigh;
 // Qwen4's low, and high or xhigh: a request's medium is its high; GLM's and Mistral's low, and high or max; Glimmer's
-// low, medium, and high or xhigh)
+// low, medium, and high or xhigh; Hy's high)
 const AUTO_BUDGET: [usize; 3] = [25, 50, 75];
 
 // In the model's own voice, after the phrase Qwen3 uses for its thinking budget; an agent's turn is told to act now
 // and to grow a large deliverable over later turns, rather than to plan it all again. Qwen4's, GLM's and Mistral's
-// turns are compact: no newlines around </think> (Mistral's [/THINK]). Glimmer's reasoning is a message: <|eom|> ends
+// turns are compact: no newlines around </think> (Mistral's [/THINK]; Hy's too, </think:opensource>). Glimmer's reasoning is a message: <|eom|> ends
 // it, and the next one's start follows (the model names its recipient).
 pub fn thinking_close(tools: bool, kind: Kind) -> String {
     let words = if tools {
@@ -245,7 +246,7 @@ pub fn thinking_close(tools: bool, kind: Kind) -> String {
         "Considering the limited time by the user, I have to give the solution based on the thinking directly now."
     };
     let end = match kind {
-        Kind::Qwen4 | Kind::Glm => "</think>",
+        Kind::Qwen4 | Kind::Glm | Kind::Hy => kind.think_end(),
         Kind::Mistral => "[/THINK]",
         Kind::Glimmer => "<|eom|><|start|>assistant",
         _ => "\n</think>\n\n",
@@ -378,6 +379,10 @@ pub fn chat_options(req: &Value, kind: Kind) -> Result<ChatOptions> {
                     .get_mut("function")
                     .and_then(Value::as_object_mut)
                     .ok_or_else(|| ApiError::bad("Invalid tool-call history", "messages"))?;
+                // Hy's template takes a call without arguments only as an empty object
+                if kind == Kind::Hy && function.get("arguments").is_none_or(|v| v.is_null() || v == "") {
+                    function.insert("arguments".into(), json!({}));
+                }
                 if let Some(args) = function.get("arguments").and_then(Value::as_str) {
                     let parsed = serde_json::from_str(args).map_err(|_| {
                         ApiError::bad("Tool-call history has invalid JSON arguments", "messages")
@@ -489,8 +494,22 @@ pub fn chat_options(req: &Value, kind: Kind) -> Result<ChatOptions> {
     // max, and enable_thinking false alone is low. Mistral's takes low, high and max (its default high) and has no
     // switch either (its model has no thinking off): mapped as GLM's. Glimmer's takes low, medium, high and xhigh (its
     // default xhigh) and raises on anything else, and has no switch either: none and minimal are low, max is xhigh, and
-    // enable_thinking false alone is low.
-    if kind == Kind::Glm || kind == Kind::Mistral || kind == Kind::Glimmer {
+    // enable_thinking false alone is low. Hy's takes high (its default) and no_think (also taken here) and raises on
+    // anything else: none and minimal are no_think, as is enable_thinking false alone, the others high.
+    if kind == Kind::Hy {
+        let names = ["none", "minimal", "no_think", "low", "medium", "high", "xhigh", "max"];
+        let effort = match &effort {
+            Some(e) => Some(e.as_str().filter(|e| names.contains(e)).ok_or_else(|| {
+                ApiError::bad("Invalid reasoning_effort", "reasoning_effort")
+            })?),
+            None => (template.get("enable_thinking") == Some(&json!(false))).then_some("none"),
+        };
+        template.remove("reasoning_effort"); // (a null raises)
+        if let Some(effort) = effort {
+            let off = ["none", "minimal", "no_think"].contains(&effort);
+            template.insert("reasoning_effort".into(), json!(if off { "no_think" } else { "high" }));
+        }
+    } else if kind == Kind::Glm || kind == Kind::Mistral || kind == Kind::Glimmer {
         let names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
         let effort = match &effort {
             Some(e) => Some(e.as_str().filter(|e| names.contains(e)).ok_or_else(|| {
@@ -619,6 +638,7 @@ mod tests {
         assert!(thinking_close(true, Kind::Qwen4).ends_with(" in later steps.</think>"));
         assert_eq!(thinking_close(false, Kind::Glm), format!("{close}</think>"));
         assert_eq!(thinking_close(false, Kind::Mistral), format!("{close}[/THINK]"));
+        assert_eq!(thinking_close(false, Kind::Hy), format!("{close}</think:opensource>"));
         assert_eq!(thinking_close(false, Kind::Glimmer), format!("{close}<|eom|><|start|>assistant"));
     }
 
@@ -638,6 +658,8 @@ mod tests {
         assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p, s.presence), (1., 1., 0, 0.005, 0.));
         let s = parse(json!({}), "glimmer", false);
         assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p, s.presence), (1., 0.95, 64, 0., 0.));
+        let s = parse(json!({}), "hy", true);
+        assert_eq!((s.temperature, s.top_p, s.top_k, s.min_p, s.presence), (0.9, 1., 0, 0., 0.));
         // the request's values win; null leaves one out
         let s = parse(json!({"temperature":0.2,"presence_penalty":1.5,"top_p":null,"seed":7}), "35b", false);
         assert_eq!((s.temperature, s.presence, s.top_p, s.seed), (0.2, 1.5, 0.8, 7));
@@ -709,6 +731,20 @@ mod tests {
         assert_eq!(glimmer(json!({"enable_thinking":false})).unwrap(), Some(json!("low")));
         assert!(glimmer(json!({"reasoning_effort":"off"})).is_err());
         assert!(glimmer(json!({"reasoning_effort":0.5})).is_err());
+        // Hy's takes high (its default) and no_think, and raises on anything else, a null too
+        let hy = |extra| options(extra, Kind::Hy).map(|[effort, _]| effort);
+        for (effort, want) in [("none", "no_think"), ("minimal", "no_think"), ("no_think", "no_think"), ("low", "high"),
+                               ("medium", "high"), ("high", "high"), ("xhigh", "high"), ("max", "high")] {
+            assert_eq!(hy(json!({"reasoning_effort":effort})).unwrap(), Some(json!(want)));
+            let kwargs = json!({"chat_template_kwargs":{"reasoning_effort":effort},"enable_thinking":false});
+            assert_eq!(hy(kwargs).unwrap(), Some(json!(want)));
+        }
+        assert_eq!(hy(json!({})).unwrap(), None);
+        assert_eq!(hy(json!({"chat_template_kwargs":{"reasoning_effort":null}})).unwrap(), None);
+        assert_eq!(hy(json!({"enable_thinking":true})).unwrap(), None);
+        assert_eq!(hy(json!({"enable_thinking":false})).unwrap(), Some(json!("no_think")));
+        assert!(hy(json!({"reasoning_effort":"off"})).is_err());
+        assert!(hy(json!({"reasoning_effort":0.5})).is_err());
         // clear_thinking: true unless the client sets it
         let clear = |kwargs: Value, kind| {
             let req = json!({"messages":[{"role":"user","content":"Hi."}],"chat_template_kwargs":kwargs});
