@@ -4,6 +4,20 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [0.18.1] - 2026-12-24
+
+### Changed
+
+- **Hy4.1 Flash reads prompts about 3 to 8 times faster**: in steps of up to 8192 tokens instead of 256 (`step_tokens`), its
+  missed experts streamed to every GPU while the CPU computes those with few tokens (`expert_policy hybrid`, now its
+  default). On a 4090 and a 3090 with a Ryzen 9 5950X and 128 GB of RAM a 4K-token prompt's first token comes after 3.0 s with
+  the Q2, 3.1 with the Q3 and 3.4 with the Q4, instead of 10.5, 24.4 and 27.7; a 16K-token prompt's after 13 to 14 s, instead
+  of 41, 100 and 112.
+- The buffers for this take about 1 GiB a GPU from the experts held there, so replies are written 4 to 8% slower.
+  `step_tokens 256` gives that back, with the slower prompts.
+- On Windows the RAM cache of Hy4.1 Flash's experts is now pinned as far as the system allows, up to about half the RAM: other
+  programs can't have that memory while the model is loaded.
+
 ## [0.18.0] - 2026-12-24
 
 ### Added
