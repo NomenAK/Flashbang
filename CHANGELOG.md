@@ -4,6 +4,15 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [0.18.2] - 2026-12-24
+
+### Changed
+
+- **Hy4.1 Flash writes faster at its default sampling** (temperature 0.9 without top-k): the GPU picks each row's candidates
+  and sums the rest, where the CPU sorted the whole vocabulary for every token and draft. On a 4090 and a 3090 with a Ryzen 9
+  5950X and 128 GB of RAM the Q2 writes code at 37 tokens a second with one stream instead of 24, and at 112 with eight instead
+  of 102. Greedy replies and those with a top-k up to 256 were fast already; penalties and a logit bias still sample on the CPU.
+
 ## [0.18.1] - 2026-12-24
 
 ### Changed
