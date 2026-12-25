@@ -1,6 +1,7 @@
 #pragma once
 // GPU ops of Hy4.1 Flash (rt/hy.cu), beside rt/ops.h's. f32 activations, row-major [rows][n]; every op reads the step's
-// varying sizes from its Meta, so a captured graph serves every later step with the same token count.
+// varying sizes from its Meta, so a captured graph serves every later step with the same token count. r0: the step's row of the
+// first of the T tokens (a pass of a longer step).
 #include "ops.h"
 
 // ---- identity hyper-connections, 4 streams of 3072
@@ -21,25 +22,25 @@ constexpr size_t HY_PAGE = (size_t)KP * 576 + KP / 4 * 128;
 
 // interleaved 3-axis rotary embedding of the last 64 dims of each head of hd (token t at m->rp[t]; pairs 0 .. 29 take axes
 // t, row, col in turn, the last two t), rows ld floats apart
-void hy_rope(float* x, int T, int heads, int hd, size_t ld, const float* fr, const Meta* m, cudaStream_t st);
+void hy_rope(float* x, int T, int heads, int hd, size_t ld, const float* fr, const Meta* m, cudaStream_t st, int r0 = 0);
 // y[t][h] = W[h] x[t][h] for H heads: W bf16 [H][N][K], K 192 or 512; heads xh (x) and yh (y) floats apart
 void hy_headmm(const void* W, const float* x, int xh, float* y, int yh, int H, int N, int K, int T, cudaStream_t st);
 // y[t][h * 576 + 512 ..] = x[t][h * 256 + 192 ..]: q's rotary dims beside its absorbed ones
 void hy_q_rot(const float* q, float* qa, int H, int T, cudaStream_t st);
 // rows of n into the ring of the token's slot: ring + slot * sstride + (pos % HY_RING) * n
-void hy_ring_put(const float* x, int n, void* ring, size_t sstride, int kvt, int T, const Meta* m, cudaStream_t st);
+void hy_ring_put(const float* x, int n, void* ring, size_t sstride, int kvt, int T, const Meta* m, cudaStream_t st, int r0 = 0);
 // the rotary positions of the step's tokens into theirs: [slot][HY_RING][3]
-void hy_pos_put(int* rpr, int T, const Meta* m, cudaStream_t st);
-void hy_kv_put(const float* kv, void* pages, int kvt, int T, const Meta* m, cudaStream_t st);
+void hy_pos_put(int* rpr, int T, const Meta* m, cudaStream_t st, int r0 = 0);
+void hy_kv_put(const float* kv, void* pages, int kvt, int T, const Meta* m, cudaStream_t st, int r0 = 0);
 // the pooled key of each pool a token completes (position % 4 == 3): per dim, the softmax over the pool's 4 positions of
 // gate + ape[i] weighs their values (from the ring); RMSNorm with w, rotated at the pool's first position, into its page
 void hy_pool(const void* ring, size_t sstride, const int* rpr, const float* ape, const float* w, float eps, const float* fr, void* pages,
-             int kvt, int T, const Meta* m, cudaStream_t st);
+             int kvt, int T, const Meta* m, cudaStream_t st, int r0 = 0);
 // the indexer's scores of queries t0 .. t0 + nq - 1 with more than 511 earlier pools (j < pos / 4): sum over the 16 heads of
 // relu(q_h . pooled_j) w_h / sqrt(16 x 128), into sc[q][j] (rows of cap); then each one's best 511, ascending, into sel[t][511]
 void hy_idx_score(const float* q, const float* w, const void* pages, int kvt, float* sc, int cap, int t0, int nq, const Meta* m,
-                  cudaStream_t st);
-void hy_idx_top(const float* sc, int cap, int* sel, int t0, int nq, const Meta* m, cudaStream_t st);
+                  cudaStream_t st, int r0 = 0);
+void hy_idx_top(const float* sc, int cap, int* sel, int t0, int nq, const Meta* m, cudaStream_t st, int r0 = 0);
 // attention of H heads (q rows of H x 576) over one shared K, V its first 512 dims, scores / 16, a learned sink per head: the
 // window's keys (ring non-null: positions pos - 511 .. pos), or a sparse layer's (pages): every position while the query has at
 // most 511 earlier pools, else its selected pools' and its own pool's up to pos. out rows of H x 512; part: HY_PART floats.
@@ -48,7 +49,7 @@ void hy_idx_top(const float* sc, int cap, int* sel, int t0, int nq, const Meta* 
 constexpr int HY_DS = 7;
 constexpr size_t HY_PART = (size_t)16 * 64 * 16 * 514;
 void hy_attn(const float* q, int H, const void* ring, size_t sstride, const void* pages, const int* sel, int kvt, const float* sink,
-             float* out, float* part, int T, const Meta* m, cudaStream_t st, const float* dk = nullptr);
+             float* out, float* part, int T, const Meta* m, cudaStream_t st, const float* dk = nullptr, int r0 = 0);
 // x *= sigmoid(g)
 void hy_gate(float* x, const float* g, size_t n, cudaStream_t st);
 
@@ -66,6 +67,10 @@ void hy_engram(float* R, const float* e, const float* kv, const float* b, const 
 // scale; then the resident experts' plan (as op_moe_plan)
 void hy_route(const float* lg, const float* b, float scale, int T, int* ids, float* wts, const int* slot, int* ng, int* gslot, int* off,
               int* rows, int* pos, int* nmiss, cudaStream_t st);
+// a long step's: the routing alone; and a lot's output rows yd added to the latent sums z of its nu tokens tok, token u's
+// (assignment, row) pairs ent[start[u]] .. ent[start[u + 1]]
+void hy_topk(const float* lg, const float* b, float scale, int T, int* ids, float* wts, cudaStream_t st);
+void hy_lot_sum(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* z, int nu, cudaStream_t st);
 // silu(min(g, c)) clamp(u, -c, c): rows of [gate 1536 | up 1536] into h rows of 1536; or, unclamped, g *= .. in place
 void hy_swiglu_rows(const float* gu, float* h, int rows, float c, cudaStream_t st);
 void hy_swiglu(float* g, const float* u, size_t n, cudaStream_t st);

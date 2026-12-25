@@ -256,7 +256,7 @@ template <int WT> __global__ void __launch_bounds__(256) k_gemvf_k(const void* W
 // gridDim.z > 1 splits K (g_part). H matrices, each with its own K of a row's inputs and N of its outputs. ADD: Y += X W^T
 using namespace nvcuda;
 
-template <int WT, bool ADD> __global__ void __launch_bounds__(128) k_gemm_tc(const void* Wp, const float* Xp, float* Yp, int M, int N, int K, int H, int kc) {
+template <int WT, bool ADD> __global__ void __launch_bounds__(128) k_gemm_tc(const void* Wp, const float* Xp, float* Yp, int M, int N, int K, int H, int kc, int xh, int yh) {
     constexpr int BM = 64, BN = 64, BK = 32, LD = BK + 4, LC = BN + 4;
     __shared__ __align__(32) float tile[(BM + BN) * LD];
     float *As = tile, *Bs = tile + BM * LD, *Cs = tile;   // the epilogue reuses the input tiles after the final barrier
@@ -264,7 +264,7 @@ template <int WT, bool ADD> __global__ void __launch_bounds__(128) k_gemm_tc(con
     const int m0 = blockIdx.y * BM, n0 = blockIdx.x % nb * BN, wid = threadIdx.x >> 5, wm = wid >> 1, wn = wid & 1;
     const int k0 = blockIdx.z * kc, k1 = min(K, k0 + kc);
     const void* W = (const char*)Wp + (size_t)h * N * K * (WT ? 2 : 4);
-    const float* X = Xp + (size_t)h * K;
+    const float* X = Xp + (size_t)h * xh;
     wmma::fragment<wmma::accumulator, 16, 16, 8, float> c[2][2];
     for (int i = 0; i < 2; i++)
         for (int j = 0; j < 2; j++)
@@ -272,7 +272,7 @@ template <int WT, bool ADD> __global__ void __launch_bounds__(128) k_gemm_tc(con
     for (int kb = k0; kb < k1; kb += BK) {
         for (int i = threadIdx.x; i < BM * BK / 4; i += 128) {   // X tile, float4s
             const int r = i / (BK / 4), c4 = i % (BK / 4);
-            const float4 v = m0 + r < M ? *(const float4*)(X + (size_t)(m0 + r) * K * H + kb + c4 * 4) : make_float4(0, 0, 0, 0);
+            const float4 v = m0 + r < M ? *(const float4*)(X + (size_t)(m0 + r) * xh * H + kb + c4 * 4) : make_float4(0, 0, 0, 0);
             float* d = As + r * LD + c4 * 4;
             d[0] = v.x;
             d[1] = v.y;
@@ -347,11 +347,11 @@ template <int WT, bool ADD> __global__ void __launch_bounds__(128) k_gemm_tc(con
         for (int j = 0; j < 2; j++)
             wmma::store_matrix_sync(Cs + (wm * 32 + i * 16) * LC + wn * 32 + j * 16, c[i][j], LC, wmma::mem_row_major);
     __syncthreads();
-    float* out = (gridDim.z > 1 ? g_part + (size_t)blockIdx.z * M * N * H : Yp) + (size_t)h * N;
+    float* out = (gridDim.z > 1 ? g_part + (size_t)blockIdx.z * M * N * H : Yp) + (size_t)h * yh;
     for (int i = threadIdx.x; i < BM * BN; i += 128) {
         const int r = i / BN, cc = i % BN;
         if (m0 + r < M && n0 + cc < N) {
-            float& y = out[(size_t)(m0 + r) * N * H + n0 + cc];
+            float& y = out[(size_t)(m0 + r) * yh * H + n0 + cc];
             y = ADD ? y + Cs[r * LC + cc] : Cs[r * LC + cc];
         }
     }
@@ -367,20 +367,20 @@ static int ksplit(int nb, int unit, int M, int N, int K, int most = 256) {
     return S;
 }
 
-template <int WT> static void gemmf(const void* W, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st) {
+template <int WT> static void gemmf(const void* W, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st, int xh = 0, int yh = 0) {
     const int nb = (int)(H * blocks(N, 64) * blocks(M, 64));
-    const int S = ksplit(nb, 128, M, H * N, K, H > 1 ? 1024 : 256), kc = (K / S + 31) / 32 * 32;
-    cu_launch(k_gemm_tc<WT, false>, dim3(H * blocks(N, 64), blocks(M, 64), S), 128, 0, st, W, X, Y, M, N, K, H, kc);
+    const int S = yh && yh != N ? 1 : ksplit(nb, 128, M, H * N, K, H > 1 ? 1024 : 256), kc = (K / S + 31) / 32 * 32;
+    cu_launch(k_gemm_tc<WT, false>, dim3(H * blocks(N, 64), blocks(M, 64), S), 128, 0, st, W, X, Y, M, N, K, H, kc, xh ? xh : K, yh ? yh : N);
     if (S > 1)
         cu_launch(k_sum_parts, blocks((size_t)M * H * N, 256), 256, 0, st, Y, S, M * H * N);
 }
 
-void op_gemmf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st) {
-    (wt == 0 ? gemmf<0> : wt == 1 ? gemmf<1> : gemmf<2>)(W, X, Y, M, N, K, H, st);
+void op_gemmf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st, int xh, int yh) {
+    (wt == 0 ? gemmf<0> : wt == 1 ? gemmf<1> : gemmf<2>)(W, X, Y, M, N, K, H, st, xh, yh);
 }
 
 void op_gemmb_add(const void* W, const float* X, float* Y, int M, int N, int K, cudaStream_t st) {
-    cu_launch(k_gemm_tc<2, true>, dim3(blocks(N, 64), blocks(M, 64)), 128, 0, st, W, X, Y, M, N, K, 1, K);
+    cu_launch(k_gemm_tc<2, true>, dim3(blocks(N, 64), blocks(M, 64)), 128, 0, st, W, X, Y, M, N, K, 1, K, K, N);
 }
 
 template <int WT> static void gemvf(const void* W, const float* Xp, float* Y, int M, int N, int K, int unit, cudaStream_t st) {

@@ -8,8 +8,8 @@
 // per-step metadata (device copy per wave and stage): token rows are segments of sequences, each with a state slot.
 // Ops that mix positions within a sequence read it, so a captured graph serves every step with the same T.
 constexpr int MT = 256, MS = 64;        // tokens, segments / logit rows per step
-constexpr int MTX = 8192, MSX = 128;    // of M5N's longer steps at most (GLM's and QFN's: 1024)
-inline int step_tokens = MT;            // GLM's, QFN's and M5N's (step_tokens: MT to 1024, M5N's to MTX)
+constexpr int MTX = 8192, MSX = 128;    // of M5N's and HY's longer steps at most (GLM's and QFN's: 1024)
+inline int step_tokens = MT;            // GLM's, QFN's, M5N's and HY's (step_tokens: MT to 1024, M5N's and HY's to MTX)
 inline int step_rows = MS;
 
 // The KV cache is a pool of pages of KP tokens, the same page numbers on every GPU (each holds its own attention
@@ -92,7 +92,8 @@ void op_rms_gate(const float* x, int ldx, float* y, int ldy, const float* w, int
 // Y[M][N] = X[M][K] W[N][K]^T, W float type wt: 0 f32, 1 f16, 2 bf16. unit > 0: a GEMV at any M, K split down to unit a block
 void op_gemvf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, cudaStream_t st, int unit = 0);
 // the same on the tensor cores at any M, K % 32 == 0. H > 1: H such matrices one after the other in W, rows X[M][H][K], Y[M][H][N]
-void op_gemmf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st);
+// (their K and N floats at the start of xh and yh, if given)
+void op_gemmf(const void* W, int wt, const float* X, float* Y, int M, int N, int K, int H, cudaStream_t st, int xh = 0, int yh = 0);
 // Y[M][N] += X[M][K] W[N][K]^T, W bf16, K % 32 == 0
 void op_gemmb_add(const void* W, const float* X, float* Y, int M, int N, int K, cudaStream_t st);
 // decode-sized bf16 GEMV, M <= 8: Y1[M][N1] = X W1^T and (N2 > 0) Y2[M][N2] = X W2^T in one launch; false if not applicable.

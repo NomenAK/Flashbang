@@ -145,16 +145,21 @@ python tool\load.py --n 16                                        the same throu
   (`mtp_streams` auto 1: the KDA states of more drafting slots would take the VRAM of experts): 14.6 tok/s writing code
   against 14.0 without; from two streams it does not draft, and the experts its VRAM would hold cost 4 - 6%.
 - **HY** (Hy4.1 Flash) on a 4090 and a 3090 with a 5950X and 128 GB (`--mode bench --gen 256 --preload wait`, greedy, the
-  same routing statistics before each run; the prompts `--gen 32`), tokens a second in all and seconds to the first token:
+  same routing statistics before each run; the prompts `--gen 32`), tokens a second in all (measured with `step_tokens 256`) and
+  seconds to the first token (the default steps, up to 8192 tokens; the 3090's clocks locked):
 
   | | code, 1 / 2 / 4 / 8 streams | prose, 1 | a prompt of 1K / 4K / 16K |
   |---|---|---|---|
-  | Q2 | 40.4 / 61.3 / 86.2 / 124 | 37.0 | 3.4 / 10.5 / 40.8 s |
-  | Q3 | 23.1 / 39.6 / 53.1 / 65.2 | 22.5 | 7.6 / 24.4 / 100 s |
-  | Q4 | 19.6 / 32.9 / 40.6 / 46.5 | 18.8 | 7.9 / 27.7 / 112 s |
+  | Q2 | 40.4 / 61.3 / 86.2 / 124 | 37.0 | 1.3 / 3.0 / 13.3 s |
+  | Q3 | 23.1 / 39.6 / 53.1 / 65.2 | 22.5 | 1.7 / 3.1 / 13.5 s |
+  | Q4 | 19.6 / 32.9 / 40.6 / 46.5 | 18.8 | 2.1 / 3.4 / 14.3 s |
 
-  The CPU's experts set the pace, of prompts most: a step of 256 tokens routes to most of a layer's 512 experts. Steps of
-  512 (`step_tokens`) read the Q2's 1K and 4K prompts slower (3.7 and 11.9 s) and the 16K one as fast. The Q2's drafts, over
+  In steps of 256 tokens, which each route to most of a layer's 512 experts, the CPU's experts set the pace of prompts: the Q4's
+  took 7.9 / 27.7 / 112 s. In long steps (RUNTIME.md 2.10) it is the RAM's bandwidth, shared by both GPUs' uploads and the CPU's
+  experts. Their buffers take 0.9 - 1.1 GiB a GPU from the resident experts, which costs decoding 4 - 8% (1, 4 and 8 streams of
+  code: the Q2 41 / 82 / 114 tok/s against 44 / 86 / 121, the Q4 21 / 39 / 45 against 22 / 42 / 49); `step_tokens 4096`
+  gives a third of that VRAM back. A 4126-token prompt that comes beside three streams of the Q4 (`--late`) has its first token
+  after 4.2 s, not 48, and their median gap between tokens meanwhile is 307 ms, not 207 (at most 0.9 s, not 0.4). The Q2's drafts, over
   three runs, bring 13 - 26% writing code with one stream (33.7 and 35.8 tok/s without, 69 - 78% of them kept) and 4 - 12% with
   two, prose nothing; with four they are within the spread and with eight they cost 9 - 11%, so the auto `mtp_streams` is 2. With
   the Q3 and the Q4 a draft's row costs more on the CPU, and one stream runs about as fast without (23.4 and 17.7). The routing

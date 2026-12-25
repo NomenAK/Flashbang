@@ -48,4 +48,5 @@ inline constexpr ModelInfo hy41_flash = {
     .arch = Arch::HY,
     .shape = { hy::D, hy::NL, hy::FF, 0, hy::AHS, 1, hy::NV },
     .image_pad = 120120,
+    .defaults = "expert_policy hybrid; prefill_balance 1",
 };

@@ -19,7 +19,7 @@ set NV="%CUDA%\bin\nvcc" -O3 -std=c++17 -gencode arch=compute_86,code=[sm_86,com
 %NV% tool\check_fusion.cu build\ops.obj build\fbcu_rt.obj -o %OUT%\check_fusion.exe || exit /b 1
 %NV% tool\check_m5n.cu build\m5n.obj -o %OUT%\check_m5n.exe || exit /b 1
 %NV% tool\check_gdn.cu build\ops.obj build\fbcu_rt.obj -o %OUT%\check_gdn.exe || exit /b 1
-%NV% -std=c++20 tool\check_hy.cu build\hy.obj -o %OUT%\check_hy.exe || exit /b 1
+%NV% -std=c++20 tool\check_hy.cu build\ops.obj build\hy.obj -o %OUT%\check_hy.exe || exit /b 1
 
 rem host checks
 set CF=/nologo /O2 /std:c++20 /EHsc /MT /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I"%CUDA%\include" /Fo%OUT%\

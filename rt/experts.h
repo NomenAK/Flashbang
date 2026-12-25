@@ -335,6 +335,16 @@ template <int NL_, int NE_, int FF_, int D_> struct ExpertCacheT : ExpertCounts 
         return b;
     }
 
+    // expert e of layer l is in a DRAM cache slot the GPUs read in place
+    bool pinned(int l, int e) {
+        if (full)
+            return false;
+        auto& c = *dram[dom(e)];
+        lock_guard lk(c.mu);
+        auto it = c.at.find((uint64_t)l * NE + e);
+        return it != c.at.end() && fio::pins.has(it->second->second->data());
+    }
+
     const uint8_t* preloaded(int l, int e) const { return host_layer[l] + (size_t)e * L[l].bytes; }
 
     // as many threads as IO workers, shared by the domains; the reads as spans of step `step`, a thread's on rows row0 ..

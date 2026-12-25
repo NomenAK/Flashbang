@@ -264,6 +264,19 @@ struct WddmBudget {
 #endif
     }
 
+    // bytes of pinned memory the process can still take: past it allocations fail, the VRAM's too (SIZE_MAX: no limit)
+    size_t pinnable() {
+        size_t n = SIZE_MAX;
+#ifdef _WIN32
+        for (IDXGIAdapter3* a : ad) {
+            DXGI_QUERY_VIDEO_MEMORY_INFO m;
+            if (a && SUCCEEDED(a->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &m)))
+                n = std::min<size_t>(n, m.Budget > m.CurrentUsage ? m.Budget - m.CurrentUsage : 0);
+        }
+#endif
+        return n;
+    }
+
     // [{"budget":bytes,"usage":bytes} or null, per GPU]; empty when no GPU has one
     string json() {
         string j;
@@ -1437,10 +1450,21 @@ int main(int argc, char** argv) {
         if (!A::qfn)
             step_rows = step_tokens > MT ? MSX : MS;
     }
-    if (A::hy)   // its rings hold a window and a step
-        step_tokens = std::clamp(cfg.i("step_tokens"), MT, 512);
+    if (A::hy)
+        step_tokens = cfg.i("step_tokens") > 0 ? std::clamp(cfg.i("step_tokens"), MT, MTX) : MTX;
     cu_fp4_parts = std::clamp(cfg.i("fp4_parts"), 0, 2);
     const int TMAX = A::glm || A::m5n || A::hy ? step_tokens : qfn::TMAX, LMAX = A::glm || A::m5n || A::hy ? step_rows : qfn::LMAX;   // tokens, logit rows a step
+    // HY: wave 0 takes the steps of more than MT tokens (every GPU streams experts for them), the others hold no buffers for them
+    auto tmax = [&](int w) { return A::hy && w ? std::min(TMAX, MT) : TMAX; };
+    auto over_waves = [&](auto& m, auto bytes) {   // the sum of a workspace's bytes
+        size_t n = 0;
+        for (int w = 0; w < waves; w++) {
+            if constexpr (A::hy)
+                m.tm = tmax(w);
+            n += bytes();
+        }
+        return n;
+    };
     // what K_QSA's jobs are, as the UI names them: QFN's QSA mixers, the other models' attention, Inkling's layer visits
     kKindNames[K_QSA] = A::qfn && !dense ? "qsa" : A::ink ? "layer" : "attention";
     if (dense) {
@@ -1662,7 +1686,7 @@ int main(int argc, char** argv) {
     xc.full = cfg.b("expert_preload_all");
     xc.upload = cfg.s("expert_policy") == "upload" || cfg.s("expert_policy") == "hybrid";
     xc.hybrid = cfg.s("expert_policy") == "hybrid";
-    const bool stream = A::m5n && xc.hybrid;   // M5N's hybrid: a prefill step's misses of many rows through a GPU ring
+    const bool stream = (A::m5n || A::hy) && xc.hybrid;   // M5N's and HY's hybrid: a prefill step's misses of many rows through a GPU ring
     if (!A::qfn && xc.upload) {
         if (stream)
             printf("expert_policy hybrid: %s streams a prefill step's misses of many rows through a GPU ring\n", A::kind);
@@ -2025,12 +2049,12 @@ int main(int argc, char** argv) {
 
     if (!dense) {
         xc.init(tc.model);
-        if constexpr (A::m5n)
+        if constexpr (A::m5n || A::hy)
             if (stream) {   // the stream's ring slots: the largest bundle, 4096-aligned for direct reads
                 size_t mb = 0;
                 for (auto& y : xc.L)
                     mb = std::max(mb, y.bytes);
-                m5n::Model::xr_bytes = (mb + 4095) / 4096 * 4096;
+                A::Model::xr_bytes = (mb + 4095) / 4096 * 4096;
             }
         if (xc.full) {   // every expert in DRAM only when they fit beside the reserve
             size_t avail, total, all = 0;
@@ -2085,7 +2109,7 @@ int main(int argc, char** argv) {
             qm.n2 = n2;
             qm.has_mtp = has_mtp && b == A::NL;
             qm.dvoc = dvoc;
-            size_t used = waves * qm.vram_bytes() + qm.state_bytes() + (d == ndev - 1 ? dl[A::NL] + spark_gpu + dsf::SNB * 4096 : 0) +
+            size_t used = over_waves(qm, [&] { return qm.vram_bytes(); }) + qm.state_bytes() + (d == ndev - 1 ? dl[A::NL] + spark_gpu + dsf::SNB * 4096 : 0) +
                           (size_t)A::NL * 4096 + (d == venc.dev ? vis_bytes : 0) + image_on(d);
             for (int l = a; l < b; l++)
                 used += dl[l];
@@ -2282,7 +2306,7 @@ int main(int argc, char** argv) {
         dn::Model dm(tc, nullptr, nullptr, a, b, slots);
         dm.has_mtp = has_mtp && d == ndev - 1;
         const size_t weights = tc.dense_bytes[d] + tc.ents.size() * 64;
-        const size_t work = waves * (dense ? dm.vram_bytes() : qm.vram_bytes());
+        const size_t work = dense ? waves * dm.vram_bytes() : over_waves(qm, [&] { return qm.vram_bytes(); });
         vram.push_back(spaces.add(gpu_name(d) + " VRAM", d, weights + work));
         ss.push_back(spaces.add(gpu_name(d) + " state", d, state_bytes(d)));
         if (!dense)
@@ -2299,8 +2323,9 @@ int main(int argc, char** argv) {
         image_model->lora_host = spaces.add("image LoRAs", -1, 0);
     }
     CK(cudaSetDevice(0));
+    typename A::Model qm0(tc, nullptr, nullptr, &xc, 0, A::NL, slots);
     const size_t stage_pinned = dense ? waves * ((ndev - 1) * dn::Model::pinned_bytes(false) + dn::Model::pinned_bytes(true))
-                                      : waves * ((ndev - 1) * A::Model::pinned_bytes(false) + A::Model::pinned_bytes(true));
+                                      : over_waves(qm0, [&] { return (ndev - 1) * qm0.pinned_bytes(false) + qm0.pinned_bytes(true); });
     Space* pinned = spaces.add("pinned host", -1, stage_pinned);
     // the load staging ring: K chunks a GPU, each at least an expert bundle (DSF's are larger than TensorCache::CH, DSpark's
     // larger still)
@@ -2434,6 +2459,21 @@ int main(int argc, char** argv) {
                    "%.1f GiB)\n",
                    expert_dram() / 1073741824.0, ram_avail / 1073741824.0, ram_total / 1073741824.0, ram_reserve(ram_total) / 1073741824.0,
                    kv_dram() / 1073741824.0);
+
+        // a stream uploads from the cache in place where its bundles are pinned: as many as leave the rest 5 GiB
+        if constexpr (A::hy)
+            if (stream && !xc.full && dcpus.size() == 1) {
+                WddmBudget wb;
+                wb.init(ndev);
+                const size_t sb = A::Model::xr_bytes, keep = image_ram + (5ull << 30), can = wb.pinnable();
+                const size_t n = std::min(expert_dram() + 64 * sb, can > keep ? can - keep : 0) / sb;
+                Space* sp = spaces.add("expert DRAM cache (pinned)", -1, 0);
+                uint8_t* p = n && sp->reserve(n * sb) ? sp->alloc(n * sb, "expert bundles", 4096) : nullptr;
+                if (p)
+                    fio::pins.init(p, sb, n);
+                printf("expert DRAM cache: %.1f GiB of it pinned (the system allows %.1f GiB)\n", p ? n * sb / 1073741824.0 : 0.0,
+                       std::min<size_t>(can, ram_total) / 1073741824.0);
+            }
     }
 
     CpuLane io(ndev + extra + 1, "IO", cfg.i("io_workers") > 0 ? cfg.i("io_workers") : workers);
@@ -2843,6 +2883,8 @@ int main(int argc, char** argv) {
                 m.dvoc = dvoc;
                 if constexpr (A::dsf)
                     m.dxc = &dxc;
+                if constexpr (A::hy)
+                    m.tm = tmax(w);
                 m.init(vram[d], ss[d], pinned, w ? pipes[0].stages[d] : nullptr);
                 if constexpr (A::qfn)
                     if (xc.upload) {
@@ -3272,7 +3314,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        const int cap = T ? std::min(TMAX, T + prefill_budget) : TMAX;
+        const int cap = T ? std::min(tmax(w), T + prefill_budget) : tmax(w);
         for (qfn::Seq* q : act) {
             if (q->wave != w || q->fly || q->kv || q->vis_wait() || q->pending.empty() || T >= cap || nl >= LMAX ||
                 (int)segs->size() >= LMAX)
@@ -3496,11 +3538,11 @@ int main(int argc, char** argv) {
 
     // every wave is in use: their number is what keeps the hardware busy (`waves`), the running streams are spread
     // evenly over them
-    auto least = [&](const vector<qfn::Seq*>& act) {   // the wave with the fewest sequences
+    auto least = [&](const vector<qfn::Seq*>& act, size_t prompt) {   // the wave with the fewest sequences (HY's long prompts: wave 0)
         vector<int> n(waves, 0);
         for (qfn::Seq* q : act)
             n[q->wave]++;
-        return (int)(std::min_element(n.begin(), n.end()) - n.begin());
+        return (int)(std::min_element(n.begin(), n.begin() + (A::hy && prompt > (size_t)MT ? 1 : waves)) - n.begin());
     };
 
     // the KV page pool: the free pages; a sequence's pages, taken and given back. A free page that still holds a run of
@@ -3676,7 +3718,7 @@ int main(int argc, char** argv) {
                     c->slot = free_slots.back();
                     free_slots.pop_back();
                     take_pages(c, (c->np + c->ng + KP - 1) / KP);
-                    c->wave = least(seqs());
+                    c->wave = least(seqs(), c->np);
                     c->pending.assign(c->ids.begin(), c->ids.begin() + c->np);
                     c->t0 = now_ns();
                     c->id = (uint32_t)c->cs;
@@ -4470,7 +4512,7 @@ int main(int argc, char** argv) {
         while (!waitq.empty() && !free_slots.empty() && nfree() >= need(waitq.front().get())) {
             qfn::Seq* q = waitq.front().get();
             q->slot = take_slot();
-            q->wave = least(seqs());
+            q->wave = least(seqs(), q->pending.size());
             vector<kvs::Key> pk;
             vector<char> have;
             if (q->blob) {   // a parked stream: its state back from host memory
@@ -4669,7 +4711,7 @@ int main(int argc, char** argv) {
                     for (int v = 0; v < waves; v++)
                         if (!pw[v] && (to < 0 || n[v] < n[to]))
                             to = v;
-                    if (q->wave == w && out(q.get()) && to != w && n[to] < share) {
+                    if (q->wave == w && out(q.get()) && to != w && n[to] < share && (!A::hy || !to || (int)q->pending.size() <= MT)) {
                         n[w]--;
                         q->wave = to;
                         n[to]++;
@@ -4708,7 +4750,9 @@ int main(int argc, char** argv) {
                     q->vis_wait() || room <= 0)
                     continue;
 
-                int n = std::min({ (int)q->pending.size(), TMAX, room });
+                if (tmax(w) < TMAX && (int)q->pending.size() > tmax(w))   // (wave 0's)
+                    continue;
+                int n = std::min({ (int)q->pending.size(), tmax(w), room });
                 for (int k : q->keep)   // a chunk ends at a cache point
                     if (k > at) {
                         n = std::min(n, k - at);

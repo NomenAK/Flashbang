@@ -177,7 +177,7 @@ __host__ __device__ __forceinline__ int axis(int i) {
     return i < 30 ? i % 3 : 0;
 }
 
-__global__ void k_rope(float* x, int T, int heads, int hd, size_t ld, const float* fr, const Meta* m) {
+__global__ void k_rope(float* x, int T, int heads, int hd, size_t ld, const float* fr, const Meta* m, int r0) {
     const size_t n = blockIdx.x * (size_t)blockDim.x + threadIdx.x;
     const int i = (int)(n % (RD / 2)), h = (int)(n / (RD / 2) % heads), t = (int)(n / (RD / 2) / heads);
     if (t >= T)
@@ -185,7 +185,7 @@ __global__ void k_rope(float* x, int T, int heads, int hd, size_t ld, const floa
 
     float* p = x + (size_t)t * ld + (size_t)h * hd + hd - RD + 2 * i;
     float s, c;
-    sincosf(m->rp[t][axis(i)] * fr[i], &s, &c);
+    sincosf(m->rp[t + r0][axis(i)] * fr[i], &s, &c);
     const float a = p[0], b = p[1];
     p[0] = a * c - b * s;
     p[1] = b * c + a * s;
@@ -229,36 +229,36 @@ __device__ __forceinline__ size_t page_of(const Meta* m, int s, int p) {
     return (size_t)m->page[m->poff[s] + p / KP] * PE;
 }
 
-__global__ void k_ring_put(const float* x, int n, void* ring, size_t sstride, int kvt, const Meta* m) {
+__global__ void k_ring_put(const float* x, int n, void* ring, size_t sstride, int kvt, const Meta* m, int r0) {
     const int t = blockIdx.x;
-    const size_t base = (size_t)m->slot[t] * sstride + (size_t)(m->pos[t] % RING) * n;
+    const size_t base = (size_t)m->slot[t + r0] * sstride + (size_t)(m->pos[t + r0] % RING) * n;
     for (int d = threadIdx.x; d < n; d += blockDim.x)
         stk(ring, base + d, kvt, x[(size_t)t * n + d]);
 }
 
-__global__ void k_pos_put(int* rpr, int T, const Meta* m) {
+__global__ void k_pos_put(int* rpr, int T, const Meta* m, int r0) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     if (t < T)
         for (int a = 0; a < 3; a++)
-            rpr[((size_t)m->slot[t] * RING + m->pos[t] % RING) * 3 + a] = m->rp[t][a];
+            rpr[((size_t)m->slot[t + r0] * RING + m->pos[t + r0] % RING) * 3 + a] = m->rp[t + r0][a];
 }
 
-__global__ void k_kv_put(const float* kv, void* pages, int kvt, const Meta* m) {
-    const int t = blockIdx.x, p = m->pos[t];
-    const size_t base = page_of(m, m->tseg[t], p) + (size_t)(p % KP) * AK;
+__global__ void k_kv_put(const float* kv, void* pages, int kvt, const Meta* m, int r0) {
+    const int t = blockIdx.x, p = m->pos[t + r0];
+    const size_t base = page_of(m, m->tseg[t + r0], p) + (size_t)(p % KP) * AK;
     for (int d = threadIdx.x; d < AK; d += blockDim.x)
         stk(pages, base + d, kvt, kv[(size_t)t * AK + d]);
 }
 
 __global__ void k_pool(const void* ring, size_t sstride, const int* rpr, const float* ape, const float* w, float eps, const float* fr,
-                       void* pages, int kvt, const Meta* m) {
+                       void* pages, int kvt, const Meta* m, int r0) {
     __shared__ float y[ID];
-    const int t = blockIdx.x, p = m->pos[t], d = threadIdx.x;
+    const int t = blockIdx.x, p = m->pos[t + r0], d = threadIdx.x;
     if (p % POOL != POOL - 1)
         return;
 
     const int p0 = p - (POOL - 1);
-    const size_t base = (size_t)m->slot[t] * sstride;
+    const size_t base = (size_t)m->slot[t + r0] * sstride;
     float lg[POOL], mx = -INFINITY;
 #pragma unroll
     for (int i = 0; i < POOL; i++)
@@ -278,22 +278,22 @@ __global__ void k_pool(const void* ring, size_t sstride, const int* rpr, const f
     if (d >= ID - RD) {
         const int i = (d - (ID - RD)) / 2;
         float sn, cs;
-        sincosf(rpr[((size_t)m->slot[t] * RING + p0 % RING) * 3 + axis(i)] * fr[i], &sn, &cs);
+        sincosf(rpr[((size_t)m->slot[t + r0] * RING + p0 % RING) * 3 + axis(i)] * fr[i], &sn, &cs);
         v = d & 1 ? y[d] * cs + y[d - 1] * sn : y[d] * cs - y[d + 1] * sn;
     }
 
-    stk(pages, page_of(m, m->tseg[t], p) + OP_ + (size_t)(p % KP / POOL) * ID + d, kvt, v);
+    stk(pages, page_of(m, m->tseg[t + r0], p) + OP_ + (size_t)(p % KP / POOL) * ID + d, kvt, v);
 }
 
 constexpr int IT = 32;   // pools a scoring block
 
 __global__ void __launch_bounds__(256) k_idx_score(const float* q, const float* w, const void* pages, int kvt, float* sc, int cap, int t0,
-                                                   const Meta* m) {
+                                                   const Meta* m, int r0) {
     __shared__ float qs[IH][ID];
     __shared__ float ks[IT][ID + 1];
     __shared__ float red[8][IT];
     const int qi = blockIdx.y, t = t0 + qi, j0 = blockIdx.x * IT;
-    const int vis = m->pos[t] / POOL, s = m->tseg[t];
+    const int vis = m->pos[t + r0] / POOL, s = m->tseg[t + r0];
     if (vis <= ITOP || j0 >= vis)
         return;
 
@@ -367,9 +367,9 @@ __device__ int find_bin(const uint32_t* hist, int n, int need, int* above) {
 }
 
 // the ITOP-th largest score by a radix search over its key's bits, then the kept pools in ascending order (ties: the lower)
-__global__ void __launch_bounds__(1024) k_idx_top(const float* sc, int cap, int* sel, int t0, const Meta* m) {
+__global__ void __launch_bounds__(1024) k_idx_top(const float* sc, int cap, int* sel, int t0, const Meta* m, int r0) {
     __shared__ uint32_t hist[4096];
-    const int qi = blockIdx.x, t = t0 + qi, n = m->pos[t] / POOL;
+    const int qi = blockIdx.x, t = t0 + qi, n = m->pos[t + r0] / POOL;
     if (n <= ITOP)
         return;
 
@@ -441,14 +441,14 @@ __device__ __forceinline__ uint32_t h2(__half a, __half b) {
 }
 
 __global__ void __launch_bounds__(KW * 32) k_attn(const float* q, int H, const void* ring, size_t sstride, const void* pages, const int* sel,
-                                                  int kvt, const float* sink, float* out, float* part, const Meta* m, const float* dk) {
+                                                  int kvt, const float* sink, float* out, float* part, const Meta* m, int r0, const float* dk) {
     extern __shared__ char smem[];
     AttnMem& M = *(AttnMem*)smem;
     constexpr int G = AB / 16;   // the block's groups of 16 heads: the tensor cores' rows
     const int t = blockIdx.y, h0 = blockIdx.x * AB, ns = gridDim.z, i = threadIdx.x, w = i >> 5, lane = i & 31;
     const int r = lane >> 2, c = 2 * (lane & 3), d0 = w * AW;   // a fragment's row (and row + 8), its pair of columns
     const int di = dk ? t % HY_DS : -1;   // a draft row's place in its segment: it sees what the token before the segment does
-    const int p = m->pos[t] - di - 1, s = m->tseg[t], own = p / POOL;
+    const int p = m->pos[t + r0] - di - 1, s = m->tseg[t + r0], own = p / POOL;
     const bool dense = ring || own <= ITOP;
     const int first = ring ? max(0, p - WIN + 1) : 0;
     const int nc = dense ? p + 1 - first : ITOP * POOL + p % POOL + 1, nk = nc + di + 1;   // cached keys, and the segment's own
@@ -498,7 +498,7 @@ __global__ void __launch_bounds__(KW * 32) k_attn(const float* q, int H, const v
             }
 
             const int pk = dense ? first + x : x < ITOP * POOL ? st[x / POOL] * POOL + x % POOL : own * POOL + x - ITOP * POOL;
-            const size_t off = ring ? (size_t)m->slot[t] * sstride + (size_t)(pk % RING) * AK + d
+            const size_t off = ring ? (size_t)m->slot[t + r0] * sstride + (size_t)(pk % RING) * AK + d
                                     : page_of(m, s, pk) + (size_t)(pk % KP) * AK + d;
             if (kvt == KV_F16)
                 *o = *(const uint4*)((const __half*)src + off);
@@ -833,6 +833,19 @@ __global__ void k_moe_sum(const float* yd, const int* pos, const float* wts, con
     z[i] = s;
 }
 
+// a lot's output rows yd into the latent sums z of its nu tokens tok: token u's (assignment, row) pairs ent start[u] .. start[u + 1]
+__global__ void __launch_bounds__(256)
+    k_lot_sum(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* z) {
+    const int u = blockIdx.x, e0 = start[u], e1 = start[u + 1];
+    float* y = z + (size_t)tok[u] * DL;
+    for (int d = threadIdx.x; d < DL; d += blockDim.x) {
+        float s = 0;
+        for (int e = e0; e < e1; e++)
+            s += wts[ent[2 * e]] * yd[(size_t)ent[2 * e + 1] * DL + d];
+        y[d] += s;
+    }
+}
+
 // ---- the DFly drafter
 
 // v = [a | b] normed each by its RMS and weights, a block a row
@@ -960,11 +973,15 @@ void hy_hc_post(float* R, const float* y, const float* ys, const float* mix, con
     cu_launch(k_hc_post, T, 256, 0, st, R, y, ys, mix, w, eps);
 }
 
-void hy_rope(float* x, int T, int heads, int hd, size_t ld, const float* fr, const Meta* m, cudaStream_t st) {
-    cu_launch(k_rope, blocks((size_t)T * heads * (RD / 2), 256), 256, 0, st, x, T, heads, hd, ld, fr, m);
+void hy_rope(float* x, int T, int heads, int hd, size_t ld, const float* fr, const Meta* m, cudaStream_t st, int r0) {
+    cu_launch(k_rope, blocks((size_t)T * heads * (RD / 2), 256), 256, 0, st, x, T, heads, hd, ld, fr, m, r0);
 }
 
 void hy_headmm(const void* W, const float* x, int xh, float* y, int yh, int H, int N, int K, int T, cudaStream_t st) {
+    if (T > 16) {
+        op_gemmf(W, 2, x, y, T, N, K, H, st, xh, yh);
+        return;
+    }
     const dim3 g(H, N / 32);
     if (K == 192)
         cu_launch(k_headmm<192>, g, 256, 0, st, (const __nv_bfloat16*)W, x, xh, y, yh, H, N, T);
@@ -976,37 +993,37 @@ void hy_q_rot(const float* q, float* qa, int H, int T, cudaStream_t st) {
     cu_launch(k_q_rot, blocks((size_t)T * H * RD, 256), 256, 0, st, q, qa, (size_t)T * H);
 }
 
-void hy_ring_put(const float* x, int n, void* ring, size_t sstride, int kvt, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_ring_put, T, 128, 0, st, x, n, ring, sstride, kvt, m);
+void hy_ring_put(const float* x, int n, void* ring, size_t sstride, int kvt, int T, const Meta* m, cudaStream_t st, int r0) {
+    cu_launch(k_ring_put, T, 128, 0, st, x, n, ring, sstride, kvt, m, r0);
 }
 
-void hy_pos_put(int* rpr, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_pos_put, blocks(T, 64), 64, 0, st, rpr, T, m);
+void hy_pos_put(int* rpr, int T, const Meta* m, cudaStream_t st, int r0) {
+    cu_launch(k_pos_put, blocks(T, 64), 64, 0, st, rpr, T, m, r0);
 }
 
-void hy_kv_put(const float* kv, void* pages, int kvt, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_kv_put, T, 128, 0, st, kv, pages, kvt, m);
+void hy_kv_put(const float* kv, void* pages, int kvt, int T, const Meta* m, cudaStream_t st, int r0) {
+    cu_launch(k_kv_put, T, 128, 0, st, kv, pages, kvt, m, r0);
 }
 
 void hy_pool(const void* ring, size_t sstride, const int* rpr, const float* ape, const float* w, float eps, const float* fr, void* pages,
-             int kvt, int T, const Meta* m, cudaStream_t st) {
-    cu_launch(k_pool, T, ID, 0, st, ring, sstride, rpr, ape, w, eps, fr, pages, kvt, m);
+             int kvt, int T, const Meta* m, cudaStream_t st, int r0) {
+    cu_launch(k_pool, T, ID, 0, st, ring, sstride, rpr, ape, w, eps, fr, pages, kvt, m, r0);
 }
 
 void hy_idx_score(const float* q, const float* w, const void* pages, int kvt, float* sc, int cap, int t0, int nq, const Meta* m,
-                  cudaStream_t st) {
-    cu_launch(k_idx_score, dim3(blocks(cap, IT), nq), 256, 0, st, q, w, pages, kvt, sc, cap, t0, m);
+                  cudaStream_t st, int r0) {
+    cu_launch(k_idx_score, dim3(blocks(cap, IT), nq), 256, 0, st, q, w, pages, kvt, sc, cap, t0, m, r0);
 }
 
-void hy_idx_top(const float* sc, int cap, int* sel, int t0, int nq, const Meta* m, cudaStream_t st) {
-    cu_launch(k_idx_top, nq, 1024, 0, st, sc, cap, sel, t0, m);
+void hy_idx_top(const float* sc, int cap, int* sel, int t0, int nq, const Meta* m, cudaStream_t st, int r0) {
+    cu_launch(k_idx_top, nq, 1024, 0, st, sc, cap, sel, t0, m, r0);
 }
 
 void hy_attn(const float* q, int H, const void* ring, size_t sstride, const void* pages, const int* sel, int kvt, const float* sink,
-             float* out, float* part, int T, const Meta* m, cudaStream_t st, const float* dk) {
+             float* out, float* part, int T, const Meta* m, cudaStream_t st, const float* dk, int r0) {
     const int ns = T <= 16 ? 16 : T <= 64 ? 4 : T <= 128 ? 2 : 1;   // key splits: decode-sized steps fill the GPU
     cudaFuncSetAttribute(k_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(AttnMem));
-    cu_launch(k_attn, dim3(H / AB, T, ns), KW * 32, sizeof(AttnMem), st, q, H, ring, sstride, pages, sel, kvt, sink, out, part, m, dk);
+    cu_launch(k_attn, dim3(H / AB, T, ns), KW * 32, sizeof(AttnMem), st, q, H, ring, sstride, pages, sel, kvt, sink, out, part, m, r0, dk);
     if (ns > 1)
         cu_launch(k_attn_join, T * H, 128, 0, st, part, sink, H, out, ns);
 }
@@ -1040,6 +1057,14 @@ void hy_swiglu(float* g, const float* u, size_t n, cudaStream_t st) {
 
 void hy_moe_sum(const float* yd, const int* pos, const float* wts, const float* yr, const int* nmiss, float* z, int T, cudaStream_t st) {
     cu_launch(k_moe_sum, blocks((size_t)T * DL, 256), 256, 0, st, yd, pos, wts, yr, nmiss, z, T);
+}
+
+void hy_topk(const float* lg, const float* b, float scale, int T, int* ids, float* wts, cudaStream_t st) {
+    cu_launch(k_topk, blocks((size_t)T * 32, 128), 128, 0, st, lg, b, scale, T, ids, wts);
+}
+
+void hy_lot_sum(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* z, int nu, cudaStream_t st) {
+    cu_launch(k_lot_sum, nu, 256, 0, st, yd, tok, start, ent, wts, z);
 }
 
 void hy_fuse_in(const float* x, const float* xh, const int* row, const float* en, const float* hn, float eps, float* out, int n, cudaStream_t st) {

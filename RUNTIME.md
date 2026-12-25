@@ -781,9 +781,23 @@ Engram:       the token and the 2 before it hash to 16 rows of 96 (2- and 3-gram
 
 Images turn by three positions: rotary pair i of the 32 by the token's t, row or column for i % 3 = 0, 1, 2, the last two by
 t; a pooled index key turns by its first member's. State: a slot has rings of 1024 positions (`HY_RING`), the latents of
-each window layer and the pool inputs of each sparse one, so a step takes 256 to 512 tokens (`step_tokens`) and nothing
+each window layer and the pool inputs of each sparse one, so attention takes at most 512 tokens at a time and nothing
 recurrent needs a second buffer; a KV page holds the sparse layers' latents and pooled keys of its 128 positions. Any
 layer may start a stage. The n-gram rows are read from the drive through QFN's row cache in DRAM.
+
+Long steps: a prompt step takes up to 8192 tokens (`step_tokens`), so that it reads an expert's weights once for all of its
+rows. Attention, routing, the shared expert and the combine run in passes of 256 (`PT`, in jobs of four, between which
+decoding steps get their turn). The CPU plans the routed experts of the whole step (`plan_long`) into lots of up to 4128 rows,
+whole experts where they fit. Under `expert_policy hybrid` (its default) the misses are divided so that the stream and the CPU
+end together, by what an expert on the link and a row on the CPU took lately; the CPU takes those of the fewest rows
+(`expert_prefill_rows` above 0: those below it). The stream (`Pipe::stream`):
+- Every GPU streams for every layer, through a ring of 12 parts of 8 bundle slots each. Another GPU than the layer's gets the
+  step's latents, routing weights and plan through host memory, and its latent sum comes back the same way.
+- The DRAM cache's bundles are in pinned memory as far as the system allows (`fio::PinSlots`; Windows: about half the RAM,
+  less 5 GiB for the rest), and are uploaded from there in place. The others are copied through a pinned staging ring first.
+- While a layer runs, the likeliest misses of the next one (by their scores, those due 8 rows) are queued behind its copies,
+  at most two uploads in flight, so the links work through attention. The resident experts run after those parts.
+Only wave 0 takes long steps, and only it has buffers for them; sequences with more than 256 prompt tokens go there.
 
 `tool/hy_pack.py` converts the checkpoint: its routed experts (INT4, a scale per 128 weights) are Q4_0 as they are (Q4) or
 quantized again to Q3_K and Q2_K with an importance matrix, all but the down matrices of layers 21 - 41, which stay Q4_0; the
@@ -1132,7 +1146,7 @@ layer (the 35B's blk.40) goes on the last GPU with its experts while it drafts (
   spill, steps of 8192 tokens) streams instead: a step of at least `expert_upload_min` prompt tokens sends its misses of at least
   `expert_prefill_rows` rows through a ring of 4 parts of 8 bundle slots in VRAM (batched direct reads into pinned
   slots, through the DRAM cache), which the GPU runs as resident experts while the CPU takes the rest; promotions stay
-  on.
+  on. HY's hybrid (its default, with `prefill_balance`) streams too, on every GPU: 2.10.
   `expert_host_copies` keeps uploaded bundles in DRAM so evictions need no d2h copy. Promotions are off.
 - **DRAM caches**: per CPU domain a cache of bundles `[gate | up | down]` (M5N's, without a gate, `[up | down]`;
   `expert_dram_mib` split evenly; -1, the

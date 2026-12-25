@@ -335,6 +335,41 @@ inline bool write_file(const string& path, const uint8_t* src, size_t n, bool di
     return true;
 }
 
+// Pinned slots for the expert caches' bundles, which the GPUs then read in place; the heap once all are in use
+struct PinSlots {
+    uint8_t* base = nullptr;
+    size_t slot = 0, n = 0;   // slot bytes, slots
+    mutex mu;
+    vector<uint32_t> free;
+
+    void init(uint8_t* p, size_t slot_bytes, size_t slots) {
+        base = p;
+        slot = slot_bytes;
+        n = slots;
+        for (size_t i = n; i-- > 0;)
+            free.push_back((uint32_t)i);
+    }
+
+    bool has(const void* p) const { return p >= base && p < base + slot * n; }
+
+    void* take(size_t bytes) {   // null: not a bundle, or none is free
+        if (heap::current != heap::Experts || bytes > slot || bytes < slot / 4 * 3)
+            return nullptr;
+        lock_guard l(mu);
+        if (free.empty())
+            return nullptr;
+        const size_t i = free.back();
+        free.pop_back();
+        return base + i * slot;
+    }
+
+    void give(void* p) {
+        lock_guard l(mu);
+        free.push_back((uint32_t)(((uint8_t*)p - base) / slot));
+    }
+};
+inline PinSlots pins;
+
 // 4 KiB-aligned, default-initialized allocator so direct_io reads land in a blob without a bounce copy or zero-fill
 template <class T> struct PageAlloc {
     using value_type = T;
@@ -348,10 +383,11 @@ template <class T> struct PageAlloc {
     T* allocate(size_t n) {
         if (n > SIZE_MAX / sizeof(T))
             throw std::bad_array_new_length();
-        return (T*)heap::allocate(n * sizeof(T), AL);
+        void* p = pins.take(n * sizeof(T));
+        return (T*)(p ? p : heap::allocate(n * sizeof(T), AL));
     }
 
-    void deallocate(T* p, size_t) noexcept { heap::release(p); }
+    void deallocate(T* p, size_t) noexcept { pins.has(p) ? pins.give(p) : heap::release(p); }
     template <class U> void construct(U* p) noexcept { ::new ((void*)p) U; }
     template <class U, class... A> void construct(U* p, A&&... a) { ::new ((void*)p) U(std::forward<A>(a)...); }
     template <class U> bool operator==(const PageAlloc<U>&) const { return true; }

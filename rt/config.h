@@ -127,7 +127,8 @@ struct Config {
             "GLM, Mistral 5 Nano, Flash Next, the 35B: tokens a step at most, 256 to 1024, Mistral 5 Nano's to 8192 (0: Flash Next and the 35B "
             "1024, or 256 with DFlash2 drafts; GLM and Mistral 1024 where the GPUs hold the whole model, else GLM 256 and Mistral 8192): a longer prompt chunk reads "
             "each expert's weights, on a GPU or the CPU, for more rows; above 256 a GLM or Mistral step also holds 128 rows with logits "
-            "(drafts), not 64. Bigger workspaces (M5N's GPU experts run in passes of 1024 tokens). Hy4.1 Flash: 256 to 512, 0: 256");
+            "(drafts), not 64. Bigger workspaces (M5N's GPU experts run in passes of 1024 tokens). Hy4.1 Flash: 256 to 8192, 0: 8192; above 256 "
+            "one wave holds the buffers, about 1 GiB a GPU at 8192");
         add("fp4_parts", "2", "restart", "Scheduling", "int", "",
             "NVFP4 experts on RTX 50 and RTX PRO Blackwell GPUs (an engine built with sm_120a code): their prompt steps multiply on the "
             "FP4 tensor cores, the activations as the sum of this many 4-bit parts (1: as NVIDIA's engines, faster in long steps; 2: "
@@ -277,7 +278,7 @@ struct Config {
             "QFN experts the GPU cache misses: computed on the CPU, uploaded to the GPU on demand, or uploaded only for steps with a "
             "long prompt segment (hybrid). Mistral 5 Nano: hybrid streams the misses of a step of at least expert_upload_min prompt "
             "tokens with at least expert_prefill_rows (else expert_upload_rows) rows through a GPU ring, the rest on the CPU (its default); "
-            "upload runs the cpu policy");
+            "Hy4.1 Flash: hybrid streams a long prompt step's misses on every GPU beside the CPU (its default); for both upload runs the cpu policy");
         add("expert_preload_all", "0", "restart", "Caches", "bool", "",
             "load every expert into immutable DRAM before serving, bypassing expert_dram_mib and its cache (off by itself when they "
             "do not fit in RAM beside a reserve)");
@@ -287,7 +288,7 @@ struct Config {
             "upload/hybrid: minimum routed rows per missing expert to upload it; smaller experts compute on CPU (1: upload every miss)");
         add("expert_prefill_rows", "0", "restart", "Caches", "int", "",
             "upload/hybrid: override expert_upload_rows for steps with a prompt segment at least expert_upload_min tokens long (0: use "
-            "expert_upload_rows)");
+            "expert_upload_rows; Hy4.1 Flash: the split that ends the stream and the CPU together)");
         add("expert_host_copies", "0", "restart", "Caches", "bool", "",
             "upload/hybrid: keep uploaded experts in the DRAM cache and skip copying evictions back while their host copy remains (uses "
             "expert_dram_mib for both GPU and CPU experts; ignored with expert_preload_all)");
