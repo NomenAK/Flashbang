@@ -265,9 +265,10 @@ struct Seq {
     int nv = Flash::NV;   // its model's vocabulary (a logits row)
 
     // its next step's rows sample from their best k logits with nothing adjusting them (adjust returns them as they are)
-    bool plain(int k) const {
+    // (mass: or from all of them, their sum known)
+    bool plain(int k, bool mass = false) const {
         return gen >= min_new && bias.empty() && !smp.presence && !smp.frequency && smp.repeat == 1 &&
-               (smp.temp <= 0 || (smp.top_k >= 1 && smp.top_k <= k));
+               (smp.temp <= 0 || (smp.top_k >= 1 && smp.top_k <= k) || (mass && smp.top_k < 1));
     }
 
     const float* adjust(const float* lo, vector<float>& row, const vector<int>& input, int ninput, int k, int extra) const {

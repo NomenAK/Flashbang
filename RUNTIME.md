@@ -912,6 +912,9 @@ mixer L+1 ...
   (a two-pass radix select over the top 22 bits of order-preserving keys, `op_sample_cand`: a superset of the best
   256) and only those cross instead of the rows; the CPU sorts them by value then id as the full-row sampler orders
   them, so the samples are the same. A row with more than 2048 candidates (near ties) reads its whole row.
+  HY's rows without top-k (its default) go this way too: the GPU also sums each row's exp((logit - best) / temperature) over
+  the vocabulary (`hy_mass`), so a draw that falls among the candidates needs no other logit, and only one that misses them
+  reads its row.
 - `Meta` (`rt/ops.h`): per token position, slot, segment and rotary triple; per segment first row, length, slot,
   state buffer, checkpoint token, page-table offset; the packed page tables. Kernels that mix positions read it, so a
   CUDA graph built once serves every later step of the same token count.

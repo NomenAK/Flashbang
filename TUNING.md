@@ -165,6 +165,9 @@ python tool\load.py --n 16                                        the same throu
   the Q3 and the Q4 a draft's row costs more on the CPU, and one stream runs about as fast without (23.4 and 17.7). The routing
   statistics of `installer/expert-stats-hy.bin` are of 1.29 million tokens of replies of all kinds: with `--promote 0` four
   streams of the Q2 write code at 72.8 tok/s from them, and at 48.4 from an hour of chats'.
+  Sampled at the model's defaults (temperature 0.9, no top-k, top-p 1; `--temp 0.9`, the code prompts, `--gen 256`, with 4 and 8
+  streams 200) the Q2 writes 37.0 / 80.8 / 112 tok/s with 1 / 4 / 8 streams, its candidates and their rows' mass from the GPU
+  (RUNTIME.md 3.4), against 23.5 / 67.6 / 102 where the CPU sorts the vocabulary for each row. Penalties and a bias still do.
 - **Expert policy**: `cpu` (default) was fastest in the four cases below, so the others are only in the file and on the
   command line. Tokens a second in all, then seconds to the first token (4090 + 3090, 5950X, `--mode bench --gen 256
   --expert-preload-all 1 --preload wait --reserve-mib 2048,1024`, the 35B with `--expert-mib 4000` so that experts

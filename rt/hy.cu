@@ -846,6 +846,57 @@ __global__ void __launch_bounds__(256)
     }
 }
 
+// ---- sampling: a row's probability mass, by blocks that each sum over their own best logit
+
+__global__ void k_mass_part(const float* x, int n, const float* temp, double* part) {
+    __shared__ float mx[256];
+    __shared__ double sum[256];
+    const int row = blockIdx.y, t = threadIdx.x, step = gridDim.x * 256;
+    const float* r = x + (size_t)row * n;
+    float m = -INFINITY;
+    for (int i = blockIdx.x * 256 + t; i < n; i += step)
+        m = fmaxf(m, r[i]);
+    mx[t] = m;
+    __syncthreads();
+    for (int o = 128; o; o /= 2) {
+        if (t < o)
+            mx[t] = fmaxf(mx[t], mx[t + o]);
+        __syncthreads();
+    }
+    m = mx[0];
+
+    double s = 0;
+    if (m > -INFINITY)
+        for (int i = blockIdx.x * 256 + t; i < n; i += step)
+            s += expf((r[i] - m) / temp[row]);
+    sum[t] = s;
+    __syncthreads();
+    for (int o = 128; o; o /= 2) {
+        if (t < o)
+            sum[t] += sum[t + o];
+        __syncthreads();
+    }
+    if (!t) {
+        double* p = part + ((size_t)row * HY_ZB + blockIdx.x) * 2;
+        p[0] = m;
+        p[1] = sum[0];
+    }
+}
+
+__global__ void k_mass_join(const double* part, const float* temp, double* z, int rows) {
+    const int r = threadIdx.x + blockIdx.x * blockDim.x;
+    if (r >= rows)
+        return;
+    const double* p = part + (size_t)r * HY_ZB * 2;
+    double m = -INFINITY, s = 0;
+    for (int b = 0; b < HY_ZB; b++)
+        m = fmax(m, p[2 * b]);
+    for (int b = 0; b < HY_ZB; b++)
+        if (p[2 * b + 1] > 0)
+            s += p[2 * b + 1] * exp((p[2 * b] - m) / temp[r]);
+    z[r] = s;
+}
+
 // ---- the DFly drafter
 
 // v = [a | b] normed each by its RMS and weights, a block a row
@@ -1065,6 +1116,11 @@ void hy_topk(const float* lg, const float* b, float scale, int T, int* ids, floa
 
 void hy_lot_sum(const float* yd, const int* tok, const int* start, const int* ent, const float* wts, float* z, int nu, cudaStream_t st) {
     cu_launch(k_lot_sum, nu, 256, 0, st, yd, tok, start, ent, wts, z);
+}
+
+void hy_mass(const float* x, int rows, int n, const float* temp, double* scratch, double* z, cudaStream_t st) {
+    cu_launch(k_mass_part, dim3(HY_ZB, rows), 256, 0, st, x, n, temp, scratch);
+    cu_launch(k_mass_join, blocks(rows, 32), 32, 0, st, (const double*)scratch, temp, z, rows);
 }
 
 void hy_fuse_in(const float* x, const float* xh, const int* row, const float* en, const float* hn, float eps, float* out, int n, cudaStream_t st) {

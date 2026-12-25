@@ -78,6 +78,10 @@ void hy_swiglu(float* g, const float* u, size_t n, cudaStream_t st);
 // *nmiss), rows of the latent 1536
 void hy_moe_sum(const float* yd, const int* pos, const float* wts, const float* yr, const int* nmiss, float* z, int T, cudaStream_t st);
 
+// sampling: z[r] = the sum over row r's n logits x of exp((x - their best) / temp[r]); scratch: rows * HY_ZB * 2 doubles
+constexpr int HY_ZB = 64;
+void hy_mass(const float* x, int rows, int n, const float* temp, double* scratch, double* z, cudaStream_t st);
+
 // ---- the DFly drafter: n segments of HY_DS rows (device ints did [n][HY_DS + 1]: the token before each row, then the drafts)
 // out[i] = [RMSNorm(x[i HY_DS]; en) | RMSNorm(xh[row[i]]; hn)], rows of 2 x 3072
 void hy_fuse_in(const float* x, const float* xh, const int* row, const float* en, const float* hn, float eps, float* out, int n, cudaStream_t st);

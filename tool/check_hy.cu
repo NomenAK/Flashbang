@@ -507,7 +507,32 @@ static void drafter() {
     result("the drafter's confidences", gc, wc, 1e-5);
 }
 
+static void mass() {
+    const int n = 120832, rows = 3;
+    auto x = rnd((size_t)rows * n, 3);
+    const vector<float> temp{ 0.9f, 1.f, 0.3f };
+    x[2 * n + 5] = -INFINITY;
+    x[n + 7] = 40;
+    double *part, *z;
+    CK(cudaMalloc(&part, rows * HY_ZB * 16));
+    CK(cudaMalloc(&z, rows * 8));
+    hy_mass(up(x), rows, n, up(temp), part, z, st);
+    const auto got = down(z, rows);
+    double err = 0;
+    for (int r = 0; r < rows; r++) {
+        const float* p = &x[(size_t)r * n];
+        const double best = *std::max_element(p, p + n);
+        double s = 0;
+        for (int i = 0; i < n; i++)
+            s += std::exp((p[i] - best) / temp[r]);
+        err = std::max(err, fabs(got[r] / s - 1));
+    }
+    failures += !(err < 1e-6);
+    printf("%-34s %.2e %s\n", "the rows' probability mass", err, err < 1e-6 ? "ok" : "FAILED");
+}
+
 static void all() {
+    mass();
     hyper();
     headmm();
     rope();

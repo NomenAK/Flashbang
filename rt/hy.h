@@ -176,6 +176,8 @@ struct Model {
     uint32_t *chist = nullptr, *csel = nullptr;
     float *cval = nullptr, *hcval = nullptr;
     int *cidx = nullptr, *ccnt = nullptr, *hcidx = nullptr, *hccnt = nullptr;
+    float *temp = nullptr, *htemp = nullptr;                              // a row's temperature
+    double *zpart = nullptr, *mass = nullptr, *hmass = nullptr;           // its hy_mass
 
     // ---- the sequence state of nslot slots (wave 0's; strides in elements)
     void* ring = nullptr;    // [slot][window layer][HY_RING][AK], then [sparse layer][value, gate][HY_RING][ID], format kvt
@@ -353,6 +355,9 @@ struct Model {
             cval = dv(LMAX * CCAP, "Sampling candidates");
             cidx = (int*)dv(LMAX * CCAP, "Sampling candidates");
             ccnt = (int*)dv(LMAX, "Sampling candidates");
+            temp = dv(LMAX, "Sampling candidates");
+            zpart = (double*)dv(LMAX * HY_ZB * 4, "Sampling candidates");
+            mass = (double*)dv(LMAX * 2, "Sampling candidates");
             if (chist) {
                 int d0 = 0;
                 CK(cudaGetDevice(&d0));
@@ -403,7 +408,7 @@ struct Model {
 
     size_t pinned_bytes(bool last) const {
         const size_t T2 = tm + 2;
-        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 1) + (g_mind.wanted() ? Mind::STEP * (size_t)DR : 0) + sizeof(Meta) / 4 + LMAX * (size_t)(D + 4) : 0;
+        const size_t head = last ? (LMAX + 2) * (size_t)NV + LMAX * (2 * CCAP + 4) + (g_mind.wanted() ? Mind::STEP * (size_t)DR : 0) + sizeof(Meta) / 4 + LMAX * (size_t)(D + 4) : 0;
         const size_t lots = tm > PT ? (xpn() + NE * NL) * 4 + XRH * XRB * xr_bytes + 8192 : 0;
         return (T2 * (DR + DL * 2 + NG * NGH * ED + 3 * TOPK * NL) + head) * 4 + sizeof(Meta) + lots + (4u << 20);
     }
@@ -586,6 +591,8 @@ struct Model {
             hcval = hp(LMAX * CCAP, "staging: sampling candidates");
             hcidx = (int*)hp(LMAX * CCAP, "staging: sampling candidates");
             hccnt = (int*)hp(LMAX, "staging: sampling candidates");
+            htemp = hp(LMAX, "staging: sampling candidates");
+            hmass = (double*)hp(LMAX * 2, "staging: sampling candidates");
             if (g_mind.wanted())
                 hmind = hp(Mind::STEP * (size_t)DR, "staging: Residual view");
         }
@@ -1183,20 +1190,23 @@ struct Model {
     void head_cand(int nlog, cudaStream_t st) {
         head(nlog, st);
         op_sample_cand(logits, nlog, NV, CAND_K, chist, csel, CCAP, cval, cidx, ccnt, st);
+        hy_mass(logits, nlog, NV, temp, zpart, mass, st);
     }
 
-    // as qfn::Model::sample_cand
+    // as qfn::Model::sample_cand; without top_k from the row's mass too, reading the row only for a draw its candidates miss
     int sample_cand(int r, const Sampling& sp, std::mt19937& rng) {
         const int n = hccnt[r];
-        if (n < 1 || n > CCAP) {
-            thread_local vector<float> row(NV);
+        thread_local vector<float> row(NV);
+        auto read = [&] {
             int d0 = 0;
             CK(cudaGetDevice(&d0));
             CK(cudaSetDevice(g->device));
             CK(cudaMemcpy(row.data(), logits + (size_t)r * NV, (size_t)NV * 4, cudaMemcpyDeviceToHost));
             CK(cudaSetDevice(d0));
-            return sample(row.data(), sp, rng);
-        }
+            return row.data();
+        };
+        if (n < 1 || n > CCAP)
+            return sample(read(), sp, rng);
 
         const float* v = hcval + (size_t)r * CCAP;
         const int* t = hcidx + (size_t)r * CCAP;
@@ -1204,7 +1214,8 @@ struct Model {
         o.resize(n);
         for (int i = 0; i < n; i++)
             o[i] = i;
-        int k = sp.temp <= 0 ? 1 : std::min(sp.top_k, n);
+        const bool all = sp.temp > 0 && sp.top_k < 1;
+        int k = sp.temp <= 0 ? 1 : all ? n : std::min(sp.top_k, n);
         std::partial_sort(o.begin(), o.begin() + k, o.end(), [&](int a, int b) { return v[a] > v[b] || (v[a] == v[b] && t[a] < t[b]); });
         if (sp.temp <= 0)
             return t[o[0]];
@@ -1213,6 +1224,35 @@ struct Model {
         double sum = 0;
         for (int i = 0; i < k; i++)
             sum += p[i] = std::exp((v[o[i]] - v[o[0]]) / sp.temp);
+        const bool whole = !all || n == NV || p[k - 1] < sp.min_p;   // the candidates hold every token that may be drawn
+        if (!whole && sp.min_p > 0)
+            return sample(read(), sp, rng);
+
+        if (!whole) {
+            sum = hmass[r];
+            if (sp.top_p >= 1) {
+                double u = std::generate_canonical<double, 53>(rng) * sum;
+                for (int i = 0; i < n; i++)
+                    if ((u -= p[i]) <= 0)
+                        return t[o[i]];
+
+                const float *lo = read(), low = v[o[n - 1]];   // among the others, in any order
+                int last = t[o[n - 1]];
+                for (int i = 0; i < NV; i++)
+                    if (lo[i] < low && lo[i] > -INFINITY) {
+                        last = i;
+                        if ((u -= std::exp((lo[i] - v[o[0]]) / sp.temp)) <= 0)
+                            break;
+                    }
+                return last;
+            }
+
+            double in = 0;
+            for (double x : p)
+                in += x;
+            if (in < sp.top_p * sum)
+                return sample(read(), sp, rng);
+        }
         while (k > 1 && p[k - 1] < sp.min_p)
             sum -= p[--k];
         double acc = 0;
@@ -2175,7 +2215,7 @@ struct Pipe {
         Model* h = &last();
         bool cand = qfn::sample_cands && nsample > 0;
         for (Seg& g : sg)
-            cand &= !g.sample || g.sq->plain(Model::CAND_K);
+            cand &= !g.sample || g.sq->plain(Model::CAND_K, true);
 
         if (h->hmind)
             prev = qfn::mind_rows(s, h, stages[0]->cpu, sg, tok, T, D, prev,
@@ -2194,12 +2234,18 @@ struct Pipe {
             edge(prev, hd);
             Job* logits_d2h;
             if (cand) {
+                std::fill(h->htemp, h->htemp + nlog, 1.f);
+                for (Seg& g : sg)
+                    if (g.sample && g.sq->smp.temp > 0)
+                        std::fill(h->htemp + g.lrow0, h->htemp + g.lrow0 + g.nlog, g.sq->smp.temp);
+                edge(copy(*h, C_META, -1, 1, h->temp, h->htemp, (size_t)nlog * 4), hd);
                 logits_d2h = add_job(s, h->g, K_COPY, -1, 2);
                 logits_d2h->what = C_LOGITS;
-                logits_d2h->aux = (uint32_t)(nlog * (2 * Model::CCAP + 1) * 4);
+                logits_d2h->aux = (uint32_t)(nlog * (2 * Model::CCAP + 3) * 4);
                 logits_d2h->gpu = [h, nlog](Job&, void* q) {
                     const size_t n = (size_t)nlog * Model::CCAP * 4;
                     CK(cudaMemcpyAsync(h->hccnt, h->ccnt, (size_t)nlog * 4, cudaMemcpyDeviceToHost, (cudaStream_t)q));
+                    CK(cudaMemcpyAsync(h->hmass, h->mass, (size_t)nlog * 8, cudaMemcpyDeviceToHost, (cudaStream_t)q));
                     CK(cudaMemcpyAsync(h->hcval, h->cval, n, cudaMemcpyDeviceToHost, (cudaStream_t)q));
                     CK(cudaMemcpyAsync(h->hcidx, h->cidx, n, cudaMemcpyDeviceToHost, (cudaStream_t)q));
                 };

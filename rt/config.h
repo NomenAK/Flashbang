@@ -206,7 +206,7 @@ struct Config {
             "output does not: every draft is verified)");
         add("sample_candidates", "1", "restart", "Model and server", "bool", "",
             "QFN and the dense models: when every sampled row of a step samples from its best 256 logits with nothing adjusting them (greedy, or top_k "
-            "1-256, no penalties or bias), the GPU picks each row's candidates and only those cross PCIe (the same samples)");
+            "1-256, no penalties or bias), the GPU picks each row's candidates and only those cross PCIe (the same samples). Hy4.1 Flash: also without top_k");
         add("mtp_head_q4", "0", "restart", "Model and server", "bool", "",
             "QFN: the MTP draft head (the draft vocabulary's rows of the lm head) as a Q4_0 copy (two thirds of its bytes; the "
             "drafts may change, the output does not)");
