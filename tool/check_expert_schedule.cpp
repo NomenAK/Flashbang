@@ -3,7 +3,8 @@
 
 Glue g_glue;
 
-void check(int chunks) {
+// two experts of one row: both in `chunks` chunks, or (mixed) the second whole
+void check(int chunks, bool mixed = false) {
     CpuPool pool;
     pool.q[0].resize(1);
     pool.q[1].resize(1);
@@ -16,7 +17,8 @@ void check(int chunks) {
     qfn::Model model(tc, nullptr, &cpu, &cache, 0, 1, 1);
     qfn::Pipe pipe;
     auto mo = make_shared<qfn::Model::Moe>();
-    mo->C = mo->Cd = chunks;   // as many down chunks as gate / up ones
+    mo->C = mo->Cd = { chunks, mixed ? 1 : chunks };   // as many down chunks as gate / up ones
+    mo->split = chunks > 1 && !mixed;
     mo->used = { 0, 1 };
     mo->u0 = { 0, 2 };
     mo->ord = { 0, 1 };
@@ -45,6 +47,19 @@ void check(int chunks) {
         assert(ex->items == 2);
         take(ex);
         complete(ex);
+    } else if (mixed) {
+        assert(pool.q[0][0].size() == 1);
+        Job* gu = pool.q[0][0].front().j;
+        assert(gu->items == chunks + 1 && !mo->down[1]);
+        for (int i = 0; i < chunks; i++)
+            release(mo->down[0]);
+        assert(pool.q[0][0].size() == 2 && pool.q[0][0].front().j == mo->down[0]);   // ahead of the whole expert
+        take(mo->down[0]);
+        complete(mo->down[0]);
+        assert(pool.q[0][0].size() == 1);   // no sum before the whole expert is done
+        take(gu);
+        complete(gu);
+        assert(pool.q[0][0].size() == 1 && pool.q[0][0].front().j->items == qfn::Model::RC);
     } else {
         assert(pool.q[0][0].size() == 1);
         Job* gu = pool.q[0][0].front().j;
@@ -54,7 +69,7 @@ void check(int chunks) {
         assert(pool.q[0][0].size() == 1 && pool.q[0][0].front().j == mo->down[0]);
         assert(mo->down[1]->wait == chunks);
         take(mo->down[0]);
-        model.reduce_ready(*mo, 1, 0);
+        model.reduce_ready(*mo, 1, 0, 0);
         assert(std::all_of(output.begin(), output.end(), [](float v) { return v == -1; }));
         for (int i = 0; i < chunks; i++)
             release(mo->down[1]);
@@ -63,8 +78,8 @@ void check(int chunks) {
         bool early = false;
         for (int k = 0; k < chunks; k++) {
             if (k)
-                model.reduce_ready(*mo, 1, k);
-            model.reduce_ready(*mo, 1, k);
+                model.reduce_ready(*mo, 1, 0, k);
+            model.reduce_ready(*mo, 1, 1, k);
             early |= k + 1 < chunks && std::any_of(output.begin(), output.end(), [](float v) { return v == 2; });
         }
 
@@ -206,6 +221,7 @@ int main() {
     g_glue = glue_base();
     for (int chunks : { 1, 2, 5, 10 })
         check(chunks);
+    check(3, true);
     for (int misses = 0; misses < 4; misses++)
         for (int min_rows : { 1, 2 })
             for (bool resident_first : { false, true })

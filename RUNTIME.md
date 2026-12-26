@@ -887,10 +887,13 @@ mixer L+1 ...
   shape serves whatever the residency.
 - A domain's experts in its DRAM cache start as soon as the routing lands, each missed one when its read is done,
   so the reads overlap the CPU's work (GLM, DeepSeek and M5N the same).
-- CPU experts are dealt to domains by `expert % domains`, largest first. With enough experts each work item runs a
-  whole expert; with few, an expert's gate / up rows are split in `C` chunks and its down rows in `Cd`, as many as
-  finish soonest over the workers (whole tiles of the CPU GEMM: 16 rows, 32 with AVX-512), and the last down chunk
-  touching a sum column reduces it (`reduce_ready`). The sum order is always by expert number (deterministic rounding).
+- CPU experts are dealt to domains by `expert % domains`, largest first. A split expert's gate / up rows go in `C`
+  chunks and its down rows in `Cd` (whole tiles of the CPU GEMM: 16 rows, 32 with AVX-512), any other is one work item.
+  In a step of up to `HOST_T` tokens every expert gets as many chunks as finish soonest over the workers. In a longer
+  one the experts' rows differ widely: only those that cost more than a worker's share of the layer (their rows plus 6,
+  about what reading an expert's weights takes) are split, into pieces of about that share, their down chunks ahead of the
+  smaller experts, which fill the gaps. When every expert is split the last down chunk touching a sum column reduces it
+  (`reduce_ready`), else the sum is a job after them. The sum order is always by expert number (deterministic rounding).
 - Upload policies (`upload_experts`): a per-layer `ExpertCache::Gate` serializes slot ownership; routing selects
   LRU victims (`choose`), IO reads the incoming bundles (`fetch`) while d2h copies victims out (`retain`), then the
   new experts run on the GPU and add into `yg`. Experts with fewer than `min_rows` routed rows stay on the CPU.

@@ -2136,11 +2136,11 @@ template <class Sh> struct ModelT {
         vector<int> ord;                    // indices of used by expert number: the sum's order
         vector<float*> xe, h, out;          // per used expert: its token rows, SwiGLU, down output (in buf)
         Scratch buf;
-        int C = 1;                          // gate / up row chunks per expert (1: an item runs a whole expert)
-        int Cd = 1;                         // and down row chunks
+        vector<int> C, Cd;                  // per used expert: gate / up and down row chunks (1: an item runs a whole expert)
+        bool split = false;                 // every expert is split: their last down chunks compute the sum
         vector<fio::BlobLru::Blob> w;       // held until the CPU experts finish
         vector<vector<int>> reads;          // per CPU domain: the experts its DRAM cache misses
-        vector<vector<int>> hits;           // and those it holds
+        vector<vector<pair<int, int>>> hits;   // and the (expert, chunk) items of those it holds
         vector<Job*> after;                 // a missed expert's gate / up, released by its read
         std::once_flag once;   // routing and split down jobs, before the first domain starts
         vector<Job*> down;
@@ -2232,9 +2232,26 @@ template <class Sh> struct ModelT {
         std::sort(mo.ord.begin(), mo.ord.end(), [&](int i, int j) { return mo.used[i] < mo.used[j]; });
 
         // a few misses are on the critical path, and one core reads an expert's weights too slowly: each phase's rows
-        // in the chunks that finish soonest over the workers (of all the domains)
-        mo.C = chunks(n, FF / cpug::g_reg.unit, workers);
-        mo.Cd = mo.C > 1 ? chunks(n, D / cpug::g_reg.unit, workers) : 1;
+        // in the chunks that finish soonest over the workers (of all the domains). In a longer step the experts' rows
+        // differ widely: only those above a worker's share of the layer are split, the small ones fill the gaps
+        const int ug = FF / cpug::g_reg.unit, ud = D / cpug::g_reg.unit;
+        if (T <= HOST_T) {
+            const int c = chunks(n, ug, workers);
+            mo.C.assign(n, c);
+            mo.Cd.assign(n, c > 1 ? chunks(n, ud, workers) : 1);
+        } else {
+            auto cost = [&](int e) { return mo.rows[e].size() + 6.f; };   // reading its weights: about 6 rows' work
+            float all = 0;
+            for (int e : mo.used)
+                all += cost(e);
+            for (int e : mo.used) {
+                const int c = (int)std::ceil(cost(e) * workers / all);
+                mo.C.push_back(std::min(c, ug));
+                mo.Cd.push_back(std::min(c, ud));
+            }
+        }
+
+        mo.split = n && *std::min_element(mo.C.begin(), mo.C.end()) > 1;
 
         mo.xe.resize(n);
         mo.h.resize(n);
@@ -2284,11 +2301,10 @@ template <class Sh> struct ModelT {
         return best;
     }
 
-    // item = (used expert, chunk of gate / up rows): its columns of SwiGLU(x Wg^T, x Wu^T)
-    void expert_gu(int l, Moe& mo, int item) {
+    // chunk c of used expert ui's gate / up rows: its columns of SwiGLU(x Wg^T, x Wu^T)
+    void expert_gu(int l, Moe& mo, int ui, int c) {
         const typename ExpertCache::Layer& xl = xc->L[l];
-        const int ui = item / mo.C;
-        const int r0 = span(FF, mo.C, item % mo.C), n = span(FF, mo.C, item % mo.C + 1) - r0;   // rows r0 .. r0 + n - 1
+        const int r0 = span(FF, mo.C[ui], c), n = span(FF, mo.C[ui], c + 1) - r0;   // rows r0 .. r0 + n - 1
         const int M = (int)mo.rows[mo.used[ui]].size();
         const uint8_t* b = bundle(mo, l, ui);
         thread_local vector<uint8_t> xq;
@@ -2302,11 +2318,10 @@ template <class Sh> struct ModelT {
             g_glue.silu_mul(gate.data() + (size_t)i * n, up.data() + (size_t)i * n, mo.h[ui] + (size_t)i * FF + r0, n);
     }
 
-    // item = (used expert, chunk of down rows): its columns of the down projection
-    void expert_down(int l, Moe& mo, int item) {
+    // chunk c of used expert ui's down rows: its columns of the down projection
+    void expert_down(int l, Moe& mo, int ui, int c) {
         const typename ExpertCache::Layer& xl = xc->L[l];
-        const int ui = item / mo.Cd;
-        const int r0 = span(D, mo.Cd, item % mo.Cd), n = span(D, mo.Cd, item % mo.Cd + 1) - r0;
+        const int r0 = span(D, mo.Cd[ui], c), n = span(D, mo.Cd[ui], c + 1) - r0;
         const int M = (int)mo.rows[mo.used[ui]].size();
         const uint8_t* b = bundle(mo, l, ui);
         thread_local vector<float> o;
@@ -2331,8 +2346,8 @@ template <class Sh> struct ModelT {
     }
 
     // The last down chunk touching a sum column computes it, in the same expert order as the batched sum.
-    void reduce_ready(Moe& mo, int T, int item) {
-        const int c0 = span(D, mo.Cd, item % mo.Cd), c1 = span(D, mo.Cd, item % mo.Cd + 1);
+    void reduce_ready(Moe& mo, int T, int ui, int i) {
+        const int c0 = span(D, mo.Cd[ui], i), c1 = span(D, mo.Cd[ui], i + 1);
         for (int c = c0 / (D / RC); c <= (c1 - 1) / (D / RC); c++)
             if (mo.columns[c].fetch_sub(1) == 1)
                 reduce(mo, T, c);
@@ -2401,16 +2416,16 @@ template <class Sh> struct PipeT {
         Job* sum = add_job(s, m->cpu, K_COMBINE, l);
         sum->prep = [mo](Job& j) {
             mo->w.clear();
-            j.items = mo->used.empty() || mo->C > 1 ? 0 : Model::RC;
+            j.items = mo->used.empty() || mo->split ? 0 : Model::RC;
         };
 
         sum->cpu = [m, mo, T](Job&, int i) { m->reduce(*mo, T, i); };
-        auto gate_up = [m, mo, l](int item) {   // chunk item % C of expert item / C (C 1: its down rows too)
-            m->expert_gu(l, *mo, item);
-            if (mo->C == 1)
-                m->expert_down(l, *mo, item);
+        auto gate_up = [m, mo, l](int ui, int c) {   // chunk c of used expert ui (of one: its down rows too)
+            m->expert_gu(l, *mo, ui, c);
+            if (mo->C[ui] == 1)
+                m->expert_down(l, *mo, ui, 0);
             else
-                release(mo->down[item / mo->C]);
+                release(mo->down[ui]);
         };
 
         // per CPU domain: the experts in its DRAM cache start at once (gu, released by rd's prep), each missed one when
@@ -2419,8 +2434,8 @@ template <class Sh> struct PipeT {
             Job* gu = add_job(s, xc->lane[d], K_EXPERTS, l);
             gu->wait = 1;
             gu->deps.push_back(ready);   // (for the hop statistics)
-            gu->prep = [mo, d](Job& j) { j.items = (int)mo->hits[d].size() * mo->C; };
-            gu->cpu = [mo, d, gate_up](Job&, int i) { gate_up(mo->hits[d][i / mo->C] * mo->C + i % mo->C); };
+            gu->prep = [mo, d](Job& j) { j.items = (int)mo->hits[d].size(); };
+            gu->cpu = [mo, d, gate_up](Job&, int i) { gate_up(mo->hits[d][i].first, mo->hits[d][i].second); };
             edge(gu, sum);
 
             Job* rd = add_job(s, xc->io, K_LOAD, l);
@@ -2441,32 +2456,34 @@ template <class Sh> struct PipeT {
                                          (int16_t)l, 0 });
                     }
 
-                    if (mo->C == 1 || mo->used.empty())
-                        return;
-
                     // Only routing extends this layer's graph; no expert can start before it returns.
                     mo->down.resize(mo->used.size());
-                    for (int c = 0; c < Model::RC; c++) {
-                        const int first = Model::chunk_of(D, mo->Cd, c * (D / Model::RC));
-                        const int last = Model::chunk_of(D, mo->Cd, (c + 1) * (D / Model::RC) - 1);
-                        mo->columns[c] = (int)mo->used.size() * (last - first + 1);
+                    for (int c = 0; mo->split && c < Model::RC; c++) {
+                        int k = 0;
+                        for (int cd : mo->Cd)
+                            k += Model::chunk_of(D, cd, (c + 1) * (D / Model::RC) - 1) - Model::chunk_of(D, cd, c * (D / Model::RC)) + 1;
+                        mo->columns[c] = k;
                     }
 
                     for (int dom = 0; dom < (int)xc->lane.size(); dom++) {
                         for (int ui = mo->u0[dom]; ui < mo->u0[dom + 1]; ui++) {
+                            if (mo->C[ui] == 1)
+                                continue;
+
+                            s->left++;
                             Job* down = mo->down[ui] = add_job(s, xc->lane[dom], K_EXPERTS, l);
-                            down->items = mo->Cd;
-                            down->wait = mo->C;   // its gate / up chunks
+                            down->items = mo->Cd[ui];
+                            down->wait = mo->C[ui];      // its gate / up chunks
+                            down->urgent = !mo->split;   // a large expert's second half goes before the small experts
                             down->cpu = [=](Job&, int i) {
-                                m->expert_down(l, *mo, ui * mo->Cd + i);
-                                m->reduce_ready(*mo, T, i);
+                                m->expert_down(l, *mo, ui, i);
+                                if (mo->split)
+                                    m->reduce_ready(*mo, T, ui, i);
                             };
 
                             edge(down, sum);
                         }
                     }
-
-                    s->left += (int)mo->down.size();
                 });
 
                 if (xc->full)
@@ -2477,9 +2494,9 @@ template <class Sh> struct PipeT {
                         mo->w[ui] = cache.find((uint64_t)l * NE + mo->used[ui]);
                         if (!mo->w[ui]) {
                             Job* g = mo->after[ui] = add_job(s, xc->lane[d], K_EXPERTS, l);
-                            g->items = mo->C;
+                            g->items = mo->C[ui];
                             g->wait = 1;
-                            g->cpu = [mo, ui, gate_up](Job&, int i) { gate_up(ui * mo->C + i); };
+                            g->cpu = [mo, ui, gate_up](Job&, int i) { gate_up(ui, i); };
                             edge(g, sum);
                             s->left++;
                             mo->reads[d].push_back(ui);
@@ -2489,7 +2506,8 @@ template <class Sh> struct PipeT {
                         cache.hits++;
                     }
 
-                    mo->hits[d].push_back(ui);
+                    for (int c = 0; c < mo->C[ui]; c++)
+                        mo->hits[d].push_back({ ui, c });
                 }
 
                 j.items = (int)mo->reads[d].size();
