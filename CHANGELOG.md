@@ -4,6 +4,16 @@ All notable changes to Flashbang are recorded here. The format follows [Keep a C
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html): before 1.0, a minor version may change
 settings, packages or the engine protocol.
 
+## [0.18.3] - 2026-12-25
+
+### Changed
+
+- **Qwen4 35B prompts whose experts spill to the CPU start up to 4% sooner**, 10% with 16 streams at once: only the experts
+  with more work than a CPU worker's share of their layer are split over the workers, where many layers had all of theirs cut
+  into up to a thousand small jobs. On a 4090 and a 3090 with a Ryzen 9 5950X a 4K-token prompt's first token comes after 3.07 s
+  with the Q4 instead of 3.20, and after 4.25 with the Q6 instead of 4.35; a 16K-token prompt of the Q6 and Flash Next's
+  prompts take as long as before. Replies are the same.
+
 ## [0.18.2] - 2026-12-24
 
 ### Changed
